@@ -19,11 +19,9 @@ use crate::{
     log::{log_activity, log_request},
     models::{CreateGame, Game, Role, ServerEvent},
     service::GameService,
-    state::{
-        AppState, GameUpdates, Games, GuestProfile, GuestProfiles, NEXT_ACTIVITY_ID,
-        get_or_create_guest_profile,
-    },
+    state::{AppState, GameUpdates, Games, GuestProfile, NEXT_ACTIVITY_ID},
 };
+use uuid::Uuid;
 
 const MAX_GAME_NAME_LENGTH: usize = 40;
 const SESSION_COOKIE_NAME: &str = "poker_session";
@@ -45,12 +43,10 @@ pub async fn run() {
 
     let games: Games = Arc::new(Mutex::new(HashMap::new()));
     let updates: GameUpdates = Arc::new(Mutex::new(HashMap::new()));
-    let guest_profiles: GuestProfiles = Arc::new(Mutex::new(HashMap::new()));
     let state = AppState {
         games,
         game_updates: updates,
-        guest_profiles,
-        _database: database,
+        database,
     };
 
     let app = Router::new()
@@ -82,8 +78,66 @@ async fn create_or_restore_session(
     ApiError,
 > {
     let existing_token = get_cookie(&headers, SESSION_COOKIE_NAME);
-    let mut profiles = state.guest_profiles.lock().await;
-    let (token, profile) = get_or_create_guest_profile(&mut profiles, existing_token);
+    let existing_profile = match existing_token.as_deref() {
+        Some(token) => find_guest_session(&state, token).await?,
+        None => None,
+    };
+
+    let (token, profile) = if let Some(profile) = existing_profile {
+        (
+            existing_token.expect("existing token must be present"),
+            profile,
+        )
+    } else {
+        let user_id = Uuid::new_v4();
+        let profile = GuestProfile {
+            user_id,
+            display_name: format!("Guest-{}", &user_id.simple().to_string()[..6]),
+            avatar: "puppy".to_string(),
+        };
+        let token = Uuid::new_v4().simple().to_string();
+        let mut transaction = state.database.begin().await.map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Database operation failed",
+            )
+        })?;
+
+        sqlx::query("INSERT INTO users (id, display_name) VALUES ($1, $2)")
+            .bind(profile.user_id)
+            .bind(&profile.display_name)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Database operation failed",
+                )
+            })?;
+
+        sqlx::query(
+            "INSERT INTO sessions (user_id, token_hash, auth_level, expires_at) \
+                 VALUES ($1, digest($2, 'sha256'), 'guest', now() + interval '30 days')",
+        )
+        .bind(profile.user_id)
+        .bind(&token)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Database operation failed",
+            )
+        })?;
+
+        transaction.commit().await.map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Database operation failed",
+            )
+        })?;
+        (token, profile)
+    };
     let secure = std::env::var("COOKIE_SECURE")
         .map(|value| value.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
@@ -103,6 +157,63 @@ async fn create_or_restore_session(
     ))
 }
 
+async fn find_guest_session(
+    state: &AppState,
+    token: &str,
+) -> Result<Option<GuestProfile>, ApiError> {
+    let profile = sqlx::query_as::<_, (Uuid, String)>(
+        "SELECT u.id, COALESCE(u.display_name, 'Guest-' || \
+         left(replace(u.id::text, '-', ''), 6)) \
+         FROM sessions s JOIN users u ON u.id = s.user_id \
+         WHERE s.token_hash = digest($1, 'sha256') \
+           AND s.auth_level = 'guest' AND s.revoked_at IS NULL \
+           AND s.expires_at > now() AND u.status = 'active'",
+    )
+    .bind(token)
+    .fetch_optional(&state.database)
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Database operation failed",
+        )
+    })?;
+
+    let Some((user_id, display_name)) = profile else {
+        return Ok(None);
+    };
+
+    sqlx::query(
+        "UPDATE sessions SET last_seen_at = now() \
+         WHERE token_hash = digest($1, 'sha256')",
+    )
+    .bind(token)
+    .execute(&state.database)
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Database operation failed",
+        )
+    })?;
+    sqlx::query("UPDATE users SET last_seen_at = now() WHERE id = $1")
+        .bind(user_id)
+        .execute(&state.database)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Database operation failed",
+            )
+        })?;
+
+    Ok(Some(GuestProfile {
+        user_id,
+        display_name,
+        avatar: "puppy".to_string(),
+    }))
+}
+
 fn get_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get(axum::http::header::COOKIE)?
@@ -119,12 +230,8 @@ async fn session_profile_from_cookie(
 ) -> Result<GuestProfile, (StatusCode, &'static str)> {
     let token = get_cookie(headers, SESSION_COOKIE_NAME)
         .ok_or((StatusCode::UNAUTHORIZED, "Guest session required"))?;
-    state
-        .guest_profiles
-        .lock()
-        .await
-        .get(&token)
-        .cloned()
+    find_guest_session(state, &token)
+        .await?
         .ok_or((StatusCode::UNAUTHORIZED, "Guest session expired"))
 }
 
@@ -152,9 +259,25 @@ async fn create_game(
         ));
     }
 
+    let id = Uuid::new_v4();
+    let deck_size = i32::try_from(input.deck_size)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Deck size is too large"))?;
+    sqlx::query("INSERT INTO games (id, name, deck_size) VALUES ($1, $2, $3)")
+        .bind(id)
+        .bind(&name)
+        .bind(deck_size)
+        .execute(&state.database)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Database operation failed",
+            )
+        })?;
+
     let service = GameService::new(state.games);
     let game = service
-        .create_game(input)
+        .create_game(input, id)
         .await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error"))?;
 
@@ -251,7 +374,7 @@ async fn handle_connection(
         let service = GameService::new(state.games.clone());
         match role {
             Role::Player => match service
-                .join_player(&id, profile.user_id, &profile.avatar)
+                .join_player(&id, profile.user_id, &profile.display_name, &profile.avatar)
                 .await
             {
                 Ok((seat, game)) => Ok((Some(seat), game)),

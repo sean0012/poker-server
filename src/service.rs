@@ -1,6 +1,6 @@
 use crate::{
     models::{CreateGame, Game, Gaze, Player},
-    state::{Games, NEXT_GAME_ID},
+    state::Games,
 };
 use uuid::Uuid;
 
@@ -18,12 +18,10 @@ impl GameService {
         self.games.lock().await.contains_key(id)
     }
 
-    pub async fn create_game(&self, input: CreateGame) -> Result<Game, &'static str> {
+    pub async fn create_game(&self, input: CreateGame, id: Uuid) -> Result<Game, &'static str> {
         let name = input.name.trim().to_string();
         let mut games = self.games.lock().await;
-        let id = NEXT_GAME_ID
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            .to_string();
+        let id = id.to_string();
 
         let game = Game {
             id: id.clone(),
@@ -33,6 +31,7 @@ impl GameService {
             players: std::array::from_fn(|index| Player {
                 seat: index + 1,
                 user_id: None,
+                display_name: None,
                 avatar: "puppy".to_string(),
                 connected: false,
                 initial_chips: input.initial_chips[index],
@@ -64,6 +63,7 @@ impl GameService {
         &self,
         id: &str,
         user_id: Uuid,
+        display_name: &str,
         avatar: &str,
     ) -> Result<(usize, Game), &'static str> {
         let mut games = self.games.lock().await;
@@ -86,6 +86,7 @@ impl GameService {
         };
 
         player.user_id = Some(user_id);
+        player.display_name = Some(display_name.to_string());
         player.avatar = avatar.to_string();
         player.connected = true;
         Ok((player.seat, game.clone()))
@@ -127,11 +128,14 @@ mod tests {
         let service = GameService::new(games.clone());
 
         let game = service
-            .create_game(CreateGame {
-                name: "test_game".to_string(),
-                deck_size: 20,
-                initial_chips: [100, 200],
-            })
+            .create_game(
+                CreateGame {
+                    name: "test_game".to_string(),
+                    deck_size: 20,
+                    initial_chips: [100, 200],
+                },
+                Uuid::new_v4(),
+            )
             .await
             .unwrap();
 
@@ -144,26 +148,31 @@ mod tests {
 
         let guest_one = Uuid::new_v4();
         let (player_seat, joined_player_game) = service
-            .join_player(&game.id, guest_one, "puppy")
+            .join_player(&game.id, guest_one, "Guest-one", "puppy")
             .await
             .unwrap();
         assert_eq!(player_seat, 1);
         assert!(joined_player_game.players[0].connected);
+        assert_eq!(
+            joined_player_game.players[0].display_name.as_deref(),
+            Some("Guest-one")
+        );
         assert_eq!(joined_player_game.players[0].avatar, "puppy");
         let serialized = serde_json::to_value(&joined_player_game).unwrap();
         assert!(serialized["players"][0].get("user_id").is_none());
+        assert_eq!(serialized["players"][0]["display_name"], "Guest-one");
         assert_eq!(serialized["players"][0]["avatar"], "puppy");
 
         service.leave_connection(&game.id, Some(1)).await;
         let (reconnected_seat, _) = service
-            .join_player(&game.id, guest_one, "puppy")
+            .join_player(&game.id, guest_one, "Guest-one", "puppy")
             .await
             .unwrap();
         assert_eq!(reconnected_seat, 1);
 
         service.leave_connection(&game.id, Some(1)).await;
         let (replacement_seat, _) = service
-            .join_player(&game.id, Uuid::new_v4(), "puppy")
+            .join_player(&game.id, Uuid::new_v4(), "Guest-two", "puppy")
             .await
             .unwrap();
         assert_eq!(replacement_seat, 1);
@@ -182,19 +191,25 @@ mod tests {
         let service = GameService::new(games.clone());
 
         let first_game = service
-            .create_game(CreateGame {
-                name: "game a / 東京".to_string(),
-                deck_size: 20,
-                initial_chips: [100, 200],
-            })
+            .create_game(
+                CreateGame {
+                    name: "game a / 東京".to_string(),
+                    deck_size: 20,
+                    initial_chips: [100, 200],
+                },
+                Uuid::new_v4(),
+            )
             .await
             .unwrap();
         let second_game = service
-            .create_game(CreateGame {
-                name: "game b".to_string(),
-                deck_size: 30,
-                initial_chips: [50, 150],
-            })
+            .create_game(
+                CreateGame {
+                    name: "game b".to_string(),
+                    deck_size: 30,
+                    initial_chips: [50, 150],
+                },
+                Uuid::new_v4(),
+            )
             .await
             .unwrap();
 

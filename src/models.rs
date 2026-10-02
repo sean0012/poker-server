@@ -13,6 +13,7 @@ pub struct Player {
     pub seat: usize,
     #[serde(skip_serializing)]
     pub user_id: Option<Uuid>,
+    pub display_name: Option<String>,
     pub avatar: String,
     pub connected: bool,
     pub initial_chips: u32,

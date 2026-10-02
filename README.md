@@ -2,7 +2,7 @@
 
 ## Local Supabase PokerDev
 
-The server reads `DATABASE_URL` from `.env` and uses SQLx to establish a connection to the Supabase local PostgreSQL project `PokerDev`. It only checks connectivity at startup; it does not run migrations or write guest profiles, sessions, or game state to PostgreSQL.
+The server reads `DATABASE_URL` from `.env` and uses SQLx to connect to the Supabase local PostgreSQL project `PokerDev`. Apply `db/schema.sql` to the database before starting the server. The server stores guest users and hashed guest sessions in `users` and `sessions`, and stores newly created games in `games`.
 
 Start the Supabase DB and get connection string.
 
@@ -14,4 +14,4 @@ Run the server from this directory so dotenv loads `.env`:
 cargo run
 ```
 
-Guest UUIDs, guest avatar profiles, and session tokens are held only in poker-server process memory. Restarting the server clears them; the next client request creates a new guest profile. Supabase production/local PostgreSQL is not used for profile persistence until OAuth/account persistence is implemented.
+Guest sessions remain valid across server restarts until their 30-day expiration. The session cookie contains a random token; only its SHA-256 hash is stored in PostgreSQL. Game IDs are database UUIDs. Live game state, including player connections, chip changes, pot, and history, is still held in process memory and is not restored after restart.
