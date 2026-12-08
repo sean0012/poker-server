@@ -1,6 +1,6 @@
 use crate::{
     models::{CreateGame, Game, Gaze, Player},
-    state::Games,
+    state::{Games, GuestProfile},
 };
 use uuid::Uuid;
 
@@ -18,12 +18,17 @@ impl GameService {
         self.games.lock().await.contains_key(id)
     }
 
-    pub async fn create_game(&self, input: CreateGame, id: Uuid) -> Result<Game, &'static str> {
+    pub async fn create_game(
+        &self,
+        input: CreateGame,
+        creator: &GuestProfile,
+    ) -> Result<Game, &'static str> {
         let name = input.name.trim().to_string();
         let mut games = self.games.lock().await;
-        let id = id.to_string();
+        let id = Uuid::new_v4().to_string();
 
-        let game = Game {
+        let mut game = Game {
+            empty_generation: 0,
             id: id.clone(),
             name: name.clone(),
             deck_size: input.deck_size,
@@ -43,6 +48,10 @@ impl GameService {
             history: Vec::new(),
         };
 
+        game.players[0].user_id = Some(creator.user_id);
+        game.players[0].display_name = Some(creator.display_name.clone());
+        game.players[0].avatar = creator.avatar.clone();
+        game.players[0].connected = true;
         games.insert(id, game.clone());
         Ok(game)
     }
@@ -89,7 +98,9 @@ impl GameService {
         player.display_name = Some(display_name.to_string());
         player.avatar = avatar.to_string();
         player.connected = true;
-        Ok((player.seat, game.clone()))
+        let seat = player.seat;
+        game.empty_generation += 1;
+        Ok((seat, game.clone()))
     }
 
     pub async fn join_spectator(&self, id: &str) -> Result<Game, &'static str> {
@@ -107,116 +118,188 @@ impl GameService {
                 Some(seat) => game.players[seat - 1].connected = false,
                 None => game.spectators = game.spectators.saturating_sub(1),
             }
+            if seat.is_some() && game.players.iter().all(|player| !player.connected) {
+                game.empty_generation += 1;
+            }
             Some(game.clone())
         } else {
             None
         }
     }
+
+    pub async fn remove_if_empty(&self, id: &str, generation: u64) -> bool {
+        let mut games = self.games.lock().await;
+        let expired = games.get(id).is_some_and(|game| {
+            game.empty_generation == generation
+                && game.players.iter().all(|player| !player.connected)
+        });
+        if expired {
+            games.remove(id);
+        }
+        expired
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::GameService;
-    use crate::{models::CreateGame, state::Games};
+    use super::*;
     use std::{collections::HashMap, sync::Arc};
     use tokio::sync::Mutex;
-    use uuid::Uuid;
 
-    #[tokio::test]
-    async fn creates_and_assigns_players_and_spectators() {
-        let games: Games = Arc::new(Mutex::new(HashMap::new()));
-        let service = GameService::new(games.clone());
+    fn service() -> GameService {
+        GameService::new(Arc::new(Mutex::new(HashMap::new())))
+    }
 
-        let game = service
+    fn guest() -> GuestProfile {
+        GuestProfile {
+            user_id: Uuid::new_v4(),
+            display_name: "Guest-one".into(),
+            avatar: "puppy".into(),
+        }
+    }
+
+    async fn create(service: &GameService, creator: &GuestProfile) -> Game {
+        service
             .create_game(
                 CreateGame {
-                    name: "test_game".to_string(),
+                    name: " test / 東京 ".into(),
                     deck_size: 20,
                     initial_chips: [100, 200],
                 },
-                Uuid::new_v4(),
+                creator,
             )
             .await
-            .unwrap();
-
-        assert_eq!(game.players[0].seat, 1);
-        assert_eq!(game.players[1].seat, 2);
-        assert_eq!(game.players[0].avatar, "puppy");
-        assert_eq!(game.players[1].avatar, "puppy");
-        assert_eq!(game.spectators, 0);
-        assert_eq!(game.name, "test_game");
-
-        let guest_one = Uuid::new_v4();
-        let (player_seat, joined_player_game) = service
-            .join_player(&game.id, guest_one, "Guest-one", "puppy")
-            .await
-            .unwrap();
-        assert_eq!(player_seat, 1);
-        assert!(joined_player_game.players[0].connected);
-        assert_eq!(
-            joined_player_game.players[0].display_name.as_deref(),
-            Some("Guest-one")
-        );
-        assert_eq!(joined_player_game.players[0].avatar, "puppy");
-        let serialized = serde_json::to_value(&joined_player_game).unwrap();
-        assert!(serialized["players"][0].get("user_id").is_none());
-        assert_eq!(serialized["players"][0]["display_name"], "Guest-one");
-        assert_eq!(serialized["players"][0]["avatar"], "puppy");
-
-        service.leave_connection(&game.id, Some(1)).await;
-        let (reconnected_seat, _) = service
-            .join_player(&game.id, guest_one, "Guest-one", "puppy")
-            .await
-            .unwrap();
-        assert_eq!(reconnected_seat, 1);
-
-        service.leave_connection(&game.id, Some(1)).await;
-        let (replacement_seat, _) = service
-            .join_player(&game.id, Uuid::new_v4(), "Guest-two", "puppy")
-            .await
-            .unwrap();
-        assert_eq!(replacement_seat, 1);
-
-        let spectator_game = service.join_spectator(&game.id).await.unwrap();
-        assert_eq!(spectator_game.spectators, 1);
-
-        service.leave_connection(&game.id, Some(1)).await;
-        let game_after_leave = service.get_game(&game.id).await.unwrap();
-        assert!(!game_after_leave.players[0].connected);
+            .unwrap()
     }
 
     #[tokio::test]
-    async fn lists_all_created_games() {
-        let games: Games = Arc::new(Mutex::new(HashMap::new()));
-        let service = GameService::new(games.clone());
+    async fn creation_seats_creator_and_keeps_rooms_in_memory() {
+        let service = service();
+        let creator = guest();
+        let game = create(&service, &creator).await;
+        assert_eq!(game.name, "test / 東京");
+        assert_eq!(game.players[0].user_id, Some(creator.user_id));
+        assert_eq!(game.players[0].display_name.as_deref(), Some("Guest-one"));
+        assert_eq!(game.players[0].avatar, "puppy");
+        assert!(game.players[0].connected);
+        assert!(!game.players[1].connected);
+        assert_eq!(game.players[1].current_chips, 200);
+        assert!(
+            service
+                .join_player(&game.id, creator.user_id, "Guest-one", "puppy")
+                .await
+                .is_err()
+        );
+        let (seat, _) = service
+            .join_player(&game.id, Uuid::new_v4(), "Guest-two", "puppy")
+            .await
+            .unwrap();
+        assert_eq!(seat, 2);
+        assert!(
+            service
+                .join_player(&game.id, Uuid::new_v4(), "Guest-three", "puppy")
+                .await
+                .is_err()
+        );
+        let other = create(&service, &guest()).await;
+        assert_ne!(game.id, other.id);
+        assert_eq!(service.list_games().await.len(), 2);
+        let serialized = serde_json::to_value(game).unwrap();
+        assert!(serialized.get("empty_generation").is_none());
+        assert!(serialized["players"][0].get("user_id").is_none());
+    }
 
-        let first_game = service
-            .create_game(
-                CreateGame {
-                    name: "game a / 東京".to_string(),
-                    deck_size: 20,
-                    initial_chips: [100, 200],
-                },
-                Uuid::new_v4(),
+    #[tokio::test]
+    async fn last_player_starts_expiry_even_with_spectators() {
+        let service = service();
+        let game = create(&service, &guest()).await;
+        service
+            .join_player(&game.id, Uuid::new_v4(), "Guest-two", "puppy")
+            .await
+            .unwrap();
+        service.join_spectator(&game.id).await.unwrap();
+        let remaining = service.leave_connection(&game.id, Some(1)).await.unwrap();
+        assert!(
+            !service
+                .remove_if_empty(&game.id, remaining.empty_generation)
+                .await
+        );
+        let empty = service.leave_connection(&game.id, Some(2)).await.unwrap();
+        assert_eq!(empty.spectators, 1);
+        assert!(service.game_exists(&game.id).await);
+        assert!(
+            service
+                .remove_if_empty(&game.id, empty.empty_generation)
+                .await
+        );
+        assert!(!service.game_exists(&game.id).await);
+        assert!(service.list_games().await.is_empty());
+        assert!(service.join_spectator(&game.id).await.is_err());
+        assert!(service.leave_connection(&game.id, None).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn reconnect_cancels_old_expiry_and_new_departure_gets_full_grace() {
+        let service = service();
+        let creator = guest();
+        let game = create(&service, &creator).await;
+        let first = service.leave_connection(&game.id, Some(1)).await.unwrap();
+        let (seat, _) = service
+            .join_player(
+                &game.id,
+                creator.user_id,
+                &creator.display_name,
+                &creator.avatar,
             )
             .await
             .unwrap();
-        let second_game = service
-            .create_game(
-                CreateGame {
-                    name: "game b".to_string(),
-                    deck_size: 30,
-                    initial_chips: [50, 150],
-                },
-                Uuid::new_v4(),
-            )
+        assert_eq!(seat, 1);
+        assert!(
+            !service
+                .remove_if_empty(&game.id, first.empty_generation)
+                .await
+        );
+        let second = service.leave_connection(&game.id, Some(1)).await.unwrap();
+        assert!(
+            !service
+                .remove_if_empty(&game.id, first.empty_generation)
+                .await
+        );
+        assert!(
+            service
+                .remove_if_empty(&game.id, second.empty_generation)
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn spectator_activity_does_not_cancel_expiry() {
+        let service = service();
+        let game = create(&service, &guest()).await;
+        let empty = service.leave_connection(&game.id, Some(1)).await.unwrap();
+        service.join_spectator(&game.id).await.unwrap();
+        service.leave_connection(&game.id, None).await.unwrap();
+        assert!(
+            service
+                .remove_if_empty(&game.id, empty.empty_generation)
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn replacement_player_cancels_expiry() {
+        let service = service();
+        let game = create(&service, &guest()).await;
+        let empty = service.leave_connection(&game.id, Some(1)).await.unwrap();
+        let (seat, _) = service
+            .join_player(&game.id, Uuid::new_v4(), "Replacement", "puppy")
             .await
             .unwrap();
-
-        let games = service.list_games().await;
-        assert_eq!(games.len(), 2);
-        assert!(games.iter().any(|game| game.name == "game a / 東京"));
-        assert!(games.iter().any(|game| game.name == "game b"));
-        assert_ne!(first_game.id, second_game.id);
+        assert_eq!(seat, 1);
+        assert!(
+            !service
+                .remove_if_empty(&game.id, empty.empty_generation)
+                .await
+        );
     }
 }

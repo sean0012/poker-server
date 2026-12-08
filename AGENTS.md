@@ -17,7 +17,3 @@
 # Coding style
 
 - Write comments in English
-
-# Features
-
-- Player, spectator 없이도 방을 만들 수 있다

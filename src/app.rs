@@ -24,6 +24,7 @@ use crate::{
 use uuid::Uuid;
 
 const MAX_GAME_NAME_LENGTH: usize = 40;
+const RECONNECT_GRACE: Duration = Duration::from_secs(10);
 const SESSION_COOKIE_NAME: &str = "poker_session";
 
 pub async fn run() {
@@ -51,7 +52,8 @@ pub async fn run() {
 
     let app = Router::new()
         .route("/session", axum::routing::post(create_or_restore_session))
-        .route("/games", get(list_games).post(create_game))
+        .route("/games", get(list_games))
+        .route("/games/create", get(create_game))
         .route("/games/{game}", get(get_game_info))
         .route("/games/{game}/player", get(join_as_player))
         .route("/games/{game}/spectator", get(join_as_spectator))
@@ -237,58 +239,65 @@ async fn session_profile_from_cookie(
 
 async fn create_game(
     State(state): State<AppState>,
-    Json(input): Json<CreateGame>,
-) -> Result<(StatusCode, Json<Game>), ApiError> {
-    let name = input.name.trim().to_string();
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let profile = session_profile_from_cookie(&state, &headers).await?;
+    Ok(ws.on_upgrade(move |mut socket| async move {
+        let input = match tokio::time::timeout(Duration::from_secs(10), socket.recv()).await {
+            Ok(Some(Ok(Message::Text(text)))) => serde_json::from_str::<CreateGame>(&text).ok(),
+            _ => None,
+        };
+        let result = match input {
+            Some(input) => match validate_game(&input) {
+                Ok(()) => {
+                    GameService::new(state.games.clone())
+                        .create_game(input, &profile)
+                        .await
+                }
+                Err(message) => Err(message),
+            },
+            None => Err("Invalid game creation request"),
+        };
+        match result {
+            Ok(game) => {
+                log_activity(
+                    "game_created",
+                    serde_json::json!({
+                        "game": game.id, "name": game.name, "deck_size": game.deck_size,
+                        "initial_chips": game.players.iter().map(|player| player.initial_chips).collect::<Vec<_>>(),
+                    }),
+                );
+                handle_connection(
+                    socket,
+                    game.id.clone(),
+                    profile,
+                    state,
+                    Role::Player,
+                    Some(game),
+                )
+                .await;
+            }
+            Err(message) => {
+                let _ = send_event(&mut socket, &ServerEvent::Error { message }).await;
+                let _ = socket.send(Message::Close(None)).await;
+            }
+        }
+    }))
+}
 
+fn validate_game(input: &CreateGame) -> Result<(), &'static str> {
+    let name = input.name.trim();
     if name.is_empty() || name.chars().count() > MAX_GAME_NAME_LENGTH {
-        return Err((StatusCode::BAD_REQUEST, "Invalid game name"));
+        return Err("Invalid game name");
     }
-
     if input.deck_size == 0 || input.deck_size % 10 != 0 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Deck size must be a positive multiple of 10",
-        ));
+        return Err("Deck size must be a positive multiple of 10");
     }
-
     if input.initial_chips.contains(&0) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Initial chips must be greater than zero",
-        ));
+        return Err("Initial chips must be greater than zero");
     }
-
-    let id = Uuid::new_v4();
-    let deck_size = i32::try_from(input.deck_size)
-        .map_err(|_| (StatusCode::BAD_REQUEST, "Deck size is too large"))?;
-    sqlx::query("INSERT INTO games (id, name, deck_size) VALUES ($1, $2, $3)")
-        .bind(id)
-        .bind(&name)
-        .bind(deck_size)
-        .execute(&state.database)
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Database operation failed",
-            )
-        })?;
-
-    let service = GameService::new(state.games);
-    let game = service
-        .create_game(input, id)
-        .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error"))?;
-
-    log_activity(
-        "game_created",
-        serde_json::json!({
-            "game": game.id, "name": game.name, "deck_size": game.deck_size, "initial_chips": game.players.iter().map(|player| player.initial_chips).collect::<Vec<_>>(),
-        }),
-    );
-
-    Ok((StatusCode::CREATED, Json(game)))
+    Ok(())
 }
 
 async fn list_games(State(state): State<AppState>) -> Json<Vec<Game>> {
@@ -340,7 +349,7 @@ async fn join(
         return Err((StatusCode::NOT_FOUND, "Game not found"));
     }
 
-    Ok(ws.on_upgrade(move |socket| handle_connection(socket, id, profile, state, role)))
+    Ok(ws.on_upgrade(move |socket| handle_connection(socket, id, profile, state, role, None)))
 }
 
 async fn handle_connection(
@@ -349,6 +358,7 @@ async fn handle_connection(
     profile: GuestProfile,
     state: AppState,
     role: Role,
+    created_game: Option<Game>,
 ) {
     let connection_id = NEXT_ACTIVITY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let activity = |event: &str, seat: Option<usize>, details: serde_json::Value| {
@@ -362,15 +372,17 @@ async fn handle_connection(
     };
     activity("websocket_connected", None, serde_json::json!({}));
 
+    let mut update_channels = state.game_updates.lock().await;
     let mut update_receiver = {
-        let mut update_channels = state.game_updates.lock().await;
         update_channels
             .entry(id.clone())
             .or_insert_with(|| broadcast::channel(32).0)
             .subscribe()
     };
 
-    let admission = {
+    let admission = if let Some(game) = created_game {
+        Ok((Some(1), game))
+    } else {
         let service = GameService::new(state.games.clone());
         match role {
             Role::Player => match service
@@ -386,6 +398,11 @@ async fn handle_connection(
             },
         }
     };
+
+    if admission.is_err() && !GameService::new(state.games.clone()).game_exists(&id).await {
+        update_channels.remove(&id);
+    }
+    drop(update_channels);
 
     let (seat, snapshot) = match admission {
         Ok(value) => value,
@@ -493,7 +510,11 @@ async fn handle_connection(
                                     }
                                 }
                             }
-                            Err(broadcast::error::RecvError::Closed) => break,
+                            Err(broadcast::error::RecvError::Closed) => {
+                                let _ = send_event(&mut socket, &ServerEvent::Error { message: "Game closed because all players left" }).await;
+                                let _ = socket.send(Message::Close(None)).await;
+                                break;
+                            },
                         }
                     }
                 }
@@ -509,13 +530,17 @@ async fn handle_connection(
         }
     }
 
-    if GameService::new(state.games.clone())
+    if let Some(game) = GameService::new(state.games.clone())
         .leave_connection(&id, seat)
         .await
-        .is_some()
     {
         if let Some(channel) = state.game_updates.lock().await.get(&id) {
             let _ = channel.send(());
+        }
+        if seat.is_some() && game.players.iter().all(|player| !player.connected) {
+            let state = state.clone();
+            let id = id.clone();
+            tokio::spawn(expire_empty_game(state, id, game.empty_generation));
         }
     }
     activity("game_left", seat, serde_json::json!({}));
@@ -526,6 +551,19 @@ async fn handle_connection(
     );
 }
 
+async fn expire_empty_game(state: AppState, id: String, generation: u64) {
+    tokio::time::sleep(RECONNECT_GRACE).await;
+    // Serialize admission and deletion so no receiver is attached to an orphan channel.
+    let mut channels = state.game_updates.lock().await;
+    if GameService::new(state.games.clone())
+        .remove_if_empty(&id, generation)
+        .await
+    {
+        channels.remove(&id);
+        log_activity("game_deleted", serde_json::json!({"game": id}));
+    }
+}
+
 async fn send_event(socket: &mut WebSocket, event: &ServerEvent) -> Result<(), axum::Error> {
     let text = serde_json::to_string(event).expect("서버 이벤트 JSON 직렬화 실패");
 
@@ -533,3 +571,80 @@ async fn send_event(socket: &mut WebSocket, event: &ServerEvent) -> Result<(), a
 }
 
 type ApiError = (StatusCode, &'static str);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_creation_input() {
+        let mut input = CreateGame {
+            name: " test ".into(),
+            deck_size: 20,
+            initial_chips: [10, 20],
+        };
+        assert!(validate_game(&input).is_ok());
+        input.name = " ".into();
+        assert!(validate_game(&input).is_err());
+        input.name = "a".repeat(41);
+        assert!(validate_game(&input).is_err());
+        input.name = "test".into();
+        input.deck_size = 15;
+        assert!(validate_game(&input).is_err());
+        input.deck_size = 0;
+        assert!(validate_game(&input).is_err());
+        input.deck_size = 20;
+        input.initial_chips = [0, 20];
+        assert!(validate_game(&input).is_err());
+    }
+
+    #[tokio::test]
+    async fn grace_expiry_removes_room_and_closes_update_channel() {
+        let state = AppState {
+            games: Arc::new(Mutex::new(HashMap::new())),
+            game_updates: Arc::new(Mutex::new(HashMap::new())),
+            database: PgPoolOptions::new()
+                .connect_lazy("postgres://localhost/unused")
+                .unwrap(),
+        };
+        let service = GameService::new(state.games.clone());
+        let creator = GuestProfile {
+            user_id: Uuid::new_v4(),
+            display_name: "Guest".into(),
+            avatar: "puppy".into(),
+        };
+        let game = service
+            .create_game(
+                CreateGame {
+                    name: "test".into(),
+                    deck_size: 20,
+                    initial_chips: [10, 10],
+                },
+                &creator,
+            )
+            .await
+            .unwrap();
+        let (sender, mut receiver) = broadcast::channel(32);
+        state
+            .game_updates
+            .lock()
+            .await
+            .insert(game.id.clone(), sender);
+        let empty = service.leave_connection(&game.id, Some(1)).await.unwrap();
+        let expiry = tokio::spawn(expire_empty_game(
+            state.clone(),
+            game.id.clone(),
+            empty.empty_generation,
+        ));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(service.game_exists(&game.id).await);
+        assert_eq!(RECONNECT_GRACE, Duration::from_secs(10));
+        expiry.await.unwrap();
+        assert!(!service.game_exists(&game.id).await);
+        assert!(!state.game_updates.lock().await.contains_key(&game.id));
+        assert!(matches!(
+            receiver.recv().await,
+            Err(broadcast::error::RecvError::Closed)
+        ));
+    }
+}

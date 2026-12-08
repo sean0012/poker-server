@@ -23,6 +23,8 @@ pub struct Player {
 
 #[derive(Clone, Serialize)]
 pub struct Game {
+    #[serde(skip_serializing)]
+    pub empty_generation: u64,
     pub id: String,
     pub name: String,
     pub deck_size: u32,
