@@ -2,6 +2,8 @@ use crate::{
     models::{CreateGame, Game, Gaze, Player},
     state::{Games, GuestProfile},
 };
+use rand::seq::SliceRandom;
+use tokio::time::{Duration, Instant};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -29,6 +31,9 @@ impl GameService {
 
         let mut game = Game {
             empty_generation: 0,
+            deck: None,
+            opening_started: None,
+            dealt_at: None,
             id: id.clone(),
             name: name.clone(),
             deck_size: input.deck_size,
@@ -100,7 +105,53 @@ impl GameService {
         player.connected = true;
         let seat = player.seat;
         game.empty_generation += 1;
+        if game.opening_started.is_none() && game.players.iter().all(|player| player.connected) {
+            game.opening_started = Some(Instant::now());
+        }
         Ok((seat, game.clone()))
+    }
+
+    pub async fn start_initial_deal(&self, id: &str) -> bool {
+        let mut games = self.games.lock().await;
+        let Some(game) = games.get_mut(id) else {
+            return false;
+        };
+        let Some(started) = game.opening_started else {
+            return false;
+        };
+        let preview_ms = u64::from(game.deck_size.div_ceil(40)) * 3000;
+        let stack_ms = 650 + u64::from(game.deck_size.min(40) - 1) * 18;
+        if game.dealt_at.is_some()
+            || !game.players.iter().all(|player| player.connected)
+            || started.elapsed() < Duration::from_millis(preview_ms + stack_ms + 720)
+        {
+            return false;
+        }
+
+        let mut deck: Vec<_> = (0..game.deck_size).collect();
+        deck.shuffle(&mut rand::rng());
+        game.deck = Some(deck.into());
+        for player in &mut game.players {
+            player.current_chips -= 1;
+        }
+        game.pot += 2;
+        game.remaining_cards -= 2;
+        game.dealt_at = Some(Instant::now());
+        true
+    }
+
+    pub async fn reveal_opponent_card(&self, id: &str, seat: usize) -> Option<u32> {
+        let games = self.games.lock().await;
+        let game = games.get(id)?;
+        if game.dealt_at?.elapsed() < Duration::from_millis(1100) {
+            return None;
+        }
+        let index = match seat {
+            1 => 1,
+            2 => 0,
+            _ => return None,
+        };
+        game.deck.as_ref()?.get(index).copied()
     }
 
     pub async fn join_spectator(&self, id: &str) -> Result<Game, &'static str> {
@@ -170,6 +221,53 @@ mod tests {
             )
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn opening_bets_once_and_only_reveals_after_deal() {
+        let service = service();
+        let game = create(&service, &guest()).await;
+        service
+            .join_player(&game.id, Uuid::new_v4(), "Opponent", "puppy")
+            .await
+            .unwrap();
+        assert!(!service.start_initial_deal(&game.id).await);
+        assert_eq!(service.reveal_opponent_card(&game.id, 1).await, None);
+
+        service
+            .games
+            .lock()
+            .await
+            .get_mut(&game.id)
+            .unwrap()
+            .opening_started = Some(Instant::now() - Duration::from_secs(10));
+        assert!(service.start_initial_deal(&game.id).await);
+        assert!(!service.start_initial_deal(&game.id).await);
+        let game = service.get_game(&game.id).await.unwrap();
+        assert_eq!(game.pot, 2);
+        assert_eq!(game.players.map(|player| player.current_chips), [99, 199]);
+        assert_eq!(game.remaining_cards, 18);
+        let deck = game.deck.unwrap();
+        let mut ordered = deck.to_vec();
+        ordered.sort_unstable();
+        assert_eq!(ordered, (0..20).collect::<Vec<_>>());
+        assert_eq!(service.reveal_opponent_card(&game.id, 1).await, None);
+
+        service
+            .games
+            .lock()
+            .await
+            .get_mut(&game.id)
+            .unwrap()
+            .dealt_at = Some(Instant::now() - Duration::from_secs(2));
+        assert_eq!(
+            service.reveal_opponent_card(&game.id, 1).await,
+            Some(deck[1])
+        );
+        assert_eq!(
+            service.reveal_opponent_card(&game.id, 2).await,
+            Some(deck[0])
+        );
     }
 
     #[tokio::test]

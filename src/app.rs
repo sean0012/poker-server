@@ -460,6 +460,25 @@ async fn handle_connection(
                             seat,
                             serde_json::json!({"type": kind, "bytes": bytes}),
                         );
+                        if let (Some(seat), Message::Text(text)) = (seat, &message) {
+                            let service = GameService::new(state.games.clone());
+                            match text.as_str() {
+                                "start_initial_deal" if service.start_initial_deal(&id).await => {
+                                    if let Some(channel) = state.game_updates.lock().await.get(&id) {
+                                        let _ = channel.send(());
+                                    }
+                                }
+                                "reveal_opponent_card" => {
+                                    if let Some(card) = service.reveal_opponent_card(&id, seat).await {
+                                        if send_event(&mut socket, &ServerEvent::OpponentCard { card }).await.is_err() {
+                                            disconnect_reason = "send_error";
+                                            break;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         if matches!(message, Message::Close(_)) {
                             disconnect_reason = "client_close";
                             break;

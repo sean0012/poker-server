@@ -25,6 +25,12 @@ pub struct Player {
 pub struct Game {
     #[serde(skip_serializing)]
     pub empty_generation: u64,
+    #[serde(skip_serializing)]
+    pub deck: Option<std::sync::Arc<[u32]>>,
+    #[serde(skip_serializing)]
+    pub opening_started: Option<tokio::time::Instant>,
+    #[serde(skip_serializing)]
+    pub dealt_at: Option<tokio::time::Instant>,
     pub id: String,
     pub name: String,
     pub deck_size: u32,
@@ -67,6 +73,7 @@ pub enum ServerEvent {
     GameUpdated {
         game: Game,
     },
+    OpponentCard { card: u32 },
     Error {
         message: &'static str,
     },
