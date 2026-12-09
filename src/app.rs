@@ -462,6 +462,14 @@ async fn handle_connection(
                         );
                         if let (Some(seat), Message::Text(text)) = (seat, &message) {
                             let service = GameService::new(state.games.clone());
+                            if let Ok(action) = serde_json::from_str::<GazeAction>(text.as_str()) {
+                                let GazeAction::SetGaze { gaze } = action;
+                                if service.set_gaze(&id, seat, gaze).await {
+                                    if let Some(channel) = state.game_updates.lock().await.get(&id) {
+                                        let _ = channel.send(());
+                                    }
+                                }
+                            }
                             match text.as_str() {
                                 "start_initial_deal" if service.start_initial_deal(&id).await => {
                                     if let Some(channel) = state.game_updates.lock().await.get(&id) {
@@ -587,6 +595,12 @@ async fn send_event(socket: &mut WebSocket, event: &ServerEvent) -> Result<(), a
     let text = serde_json::to_string(event).expect("서버 이벤트 JSON 직렬화 실패");
 
     socket.send(Message::Text(text.into())).await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum GazeAction {
+    SetGaze { gaze: crate::models::Gaze },
 }
 
 type ApiError = (StatusCode, &'static str);

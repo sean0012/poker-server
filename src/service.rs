@@ -103,12 +103,28 @@ impl GameService {
         player.display_name = Some(display_name.to_string());
         player.avatar = avatar.to_string();
         player.connected = true;
+        player.gaze = Gaze::Opponent;
         let seat = player.seat;
         game.empty_generation += 1;
         if game.opening_started.is_none() && game.players.iter().all(|player| player.connected) {
             game.opening_started = Some(Instant::now());
         }
         Ok((seat, game.clone()))
+    }
+
+    pub async fn set_gaze(&self, id: &str, seat: usize, gaze: Gaze) -> bool {
+        let mut games = self.games.lock().await;
+        let Some(game) = games.get_mut(id) else {
+            return false;
+        };
+        let Some(player) = game.players.iter_mut().find(|player| player.seat == seat) else {
+            return false;
+        };
+        if !player.connected || player.gaze == gaze {
+            return false;
+        }
+        player.gaze = gaze;
+        true
     }
 
     pub async fn start_initial_deal(&self, id: &str) -> bool {
