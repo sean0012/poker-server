@@ -244,6 +244,7 @@ async fn create_game(
 ) -> Result<Response, ApiError> {
     let profile = session_profile_from_cookie(&state, &headers).await?;
     Ok(ws.on_upgrade(move |mut socket| async move {
+        let connection_id = NEXT_ACTIVITY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let input = match tokio::time::timeout(Duration::from_secs(10), socket.recv()).await {
             Ok(Some(Ok(Message::Text(text)))) => serde_json::from_str::<CreateGame>(&text).ok(),
             _ => None,
@@ -252,7 +253,7 @@ async fn create_game(
             Some(input) => match validate_game(&input) {
                 Ok(()) => {
                     GameService::new(state.games.clone())
-                        .create_game(input, &profile)
+                        .create_game(input, &profile, connection_id)
                         .await
                 }
                 Err(message) => Err(message),
@@ -275,6 +276,7 @@ async fn create_game(
                     state,
                     Role::Player,
                     Some(game),
+                    connection_id,
                 )
                 .await;
             }
@@ -349,7 +351,10 @@ async fn join(
         return Err((StatusCode::NOT_FOUND, "Game not found"));
     }
 
-    Ok(ws.on_upgrade(move |socket| handle_connection(socket, id, profile, state, role, None)))
+    Ok(ws.on_upgrade(move |socket| {
+        let connection_id = NEXT_ACTIVITY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        handle_connection(socket, id, profile, state, role, None, connection_id)
+    }))
 }
 
 async fn handle_connection(
@@ -359,8 +364,8 @@ async fn handle_connection(
     state: AppState,
     role: Role,
     created_game: Option<Game>,
+    connection_id: u64,
 ) {
-    let connection_id = NEXT_ACTIVITY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let activity = |event: &str, seat: Option<usize>, details: serde_json::Value| {
         log_activity(
             event,
@@ -386,7 +391,13 @@ async fn handle_connection(
         let service = GameService::new(state.games.clone());
         match role {
             Role::Player => match service
-                .join_player(&id, profile.user_id, &profile.display_name, &profile.avatar)
+                .join_player(
+                    &id,
+                    profile.user_id,
+                    &profile.display_name,
+                    &profile.avatar,
+                    connection_id,
+                )
                 .await
             {
                 Ok((seat, game)) => Ok((Some(seat), game)),
@@ -425,10 +436,20 @@ async fn handle_connection(
     };
 
     activity("game_joined", seat, serde_json::json!({}));
+    let opening_now = snapshot
+        .opening_paused_at
+        .unwrap_or_else(tokio::time::Instant::now);
     let event = ServerEvent::Joined {
         role,
         seat,
-        game: snapshot.clone(),
+        opening_elapsed_ms: snapshot
+            .opening_started
+            .map(|started| (opening_now - started).as_millis() as u64),
+        deal_elapsed_ms: snapshot
+            .dealt_at
+            .map(|dealt| (opening_now - dealt).as_millis() as u64),
+        opponent_card: seat.and_then(|seat| snapshot.opponent_card(seat, opening_now)),
+        game: snapshot,
     };
 
     let mut disconnect_reason = "stream_ended";
@@ -464,20 +485,20 @@ async fn handle_connection(
                             let service = GameService::new(state.games.clone());
                             if let Ok(action) = serde_json::from_str::<GazeAction>(text.as_str()) {
                                 let GazeAction::SetGaze { gaze } = action;
-                                if service.set_gaze(&id, seat, gaze).await {
+                                if service.set_gaze(&id, seat, connection_id, gaze).await {
                                     if let Some(channel) = state.game_updates.lock().await.get(&id) {
                                         let _ = channel.send(());
                                     }
                                 }
                             }
                             match text.as_str() {
-                                "start_initial_deal" if service.start_initial_deal(&id).await => {
+                                "start_initial_deal" if service.start_initial_deal(&id, seat, connection_id).await => {
                                     if let Some(channel) = state.game_updates.lock().await.get(&id) {
                                         let _ = channel.send(());
                                     }
                                 }
                                 "reveal_opponent_card" => {
-                                    if let Some(card) = service.reveal_opponent_card(&id, seat).await {
+                                    if let Some(card) = service.reveal_opponent_card(&id, seat, connection_id).await {
                                         if send_event(&mut socket, &ServerEvent::OpponentCard { card }).await.is_err() {
                                             disconnect_reason = "send_error";
                                             break;
@@ -506,31 +527,25 @@ async fn handle_connection(
                     }
                     update = update_receiver.recv() => {
                         match update {
-                            Ok(()) => {
+                            update @ (Ok(()) | Err(broadcast::error::RecvError::Lagged(_))) => {
+                                if let Err(broadcast::error::RecvError::Lagged(skipped)) = update {
+                                    activity(
+                                        "websocket_update_lagged",
+                                        seat,
+                                        serde_json::json!({"skipped": skipped}),
+                                    );
+                                }
                                 if let Ok(game) = GameService::new(state.games.clone()).get_game(&id).await {
+                                    if seat.is_some_and(|seat| game.players[seat - 1].connection_id != Some(connection_id)) {
+                                        let _ = send_event(&mut socket, &ServerEvent::Error { message: "Player connection replaced" }).await;
+                                        disconnect_reason = "connection_replaced";
+                                        break;
+                                    }
                                     if let Err(error) = send_event(&mut socket, &ServerEvent::GameUpdated { game }).await {
                                         activity(
                                             "websocket_error",
                                             seat,
                                             serde_json::json!({"operation": "send_update", "error": error.to_string()}),
-                                        );
-                                        disconnect_reason = "send_error";
-                                        break;
-                                    }
-                                }
-                            }
-                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                                activity(
-                                    "websocket_update_lagged",
-                                    seat,
-                                    serde_json::json!({"skipped": skipped}),
-                                );
-                                if let Ok(game) = GameService::new(state.games.clone()).get_game(&id).await {
-                                    if let Err(error) = send_event(&mut socket, &ServerEvent::GameUpdated { game }).await {
-                                        activity(
-                                            "websocket_error",
-                                            seat,
-                                            serde_json::json!({"operation": "send_resync", "error": error.to_string()}),
                                         );
                                         disconnect_reason = "send_error";
                                         break;
@@ -558,7 +573,7 @@ async fn handle_connection(
     }
 
     if let Some(game) = GameService::new(state.games.clone())
-        .leave_connection(&id, seat)
+        .leave_connection(&id, seat, connection_id)
         .await
     {
         if let Some(channel) = state.game_updates.lock().await.get(&id) {
@@ -654,6 +669,7 @@ mod tests {
                     initial_chips: [10, 10],
                 },
                 &creator,
+                1,
             )
             .await
             .unwrap();
@@ -663,7 +679,10 @@ mod tests {
             .lock()
             .await
             .insert(game.id.clone(), sender);
-        let empty = service.leave_connection(&game.id, Some(1)).await.unwrap();
+        let empty = service
+            .leave_connection(&game.id, Some(1), 1)
+            .await
+            .unwrap();
         let expiry = tokio::spawn(expire_empty_game(
             state.clone(),
             game.id.clone(),
