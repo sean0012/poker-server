@@ -15,9 +15,12 @@ pub struct Player {
     pub user_id: Option<Uuid>,
     #[serde(skip_serializing)]
     pub connection_id: Option<u64>,
+    #[serde(skip_serializing)]
+    pub reconnect_deadline: Option<tokio::time::Instant>,
     pub display_name: Option<String>,
     pub avatar: String,
     pub connected: bool,
+    pub disconnected: bool,
     pub initial_chips: u32,
     pub current_chips: u32,
     pub gaze: Gaze,

@@ -6,6 +6,8 @@ use rand::seq::SliceRandom;
 use tokio::time::{Duration, Instant};
 use uuid::Uuid;
 
+pub const RECONNECT_GRACE: Duration = Duration::from_secs(10);
+
 #[derive(Clone)]
 pub struct GameService {
     games: Games,
@@ -44,9 +46,11 @@ impl GameService {
                 seat: index + 1,
                 user_id: None,
                 connection_id: None,
+                reconnect_deadline: None,
                 display_name: None,
                 avatar: "puppy".to_string(),
                 connected: false,
+                disconnected: false,
                 initial_chips: input.initial_chips[index],
                 current_chips: input.initial_chips[index],
                 gaze: Gaze::Opponent,
@@ -84,15 +88,26 @@ impl GameService {
         display_name: &str,
         avatar: &str,
         connection_id: u64,
-    ) -> Result<(usize, Game), &'static str> {
+    ) -> Result<(Option<usize>, Game), &'static str> {
         let mut games = self.games.lock().await;
         let game = games.get_mut(id).ok_or("Game not found")?;
+        let now = Instant::now();
 
         let player = if let Some(player) = game
             .players
             .iter_mut()
             .find(|player| player.user_id == Some(user_id))
         {
+            if player.disconnected
+                || player
+                    .reconnect_deadline
+                    .is_some_and(|deadline| now >= deadline)
+            {
+                player.disconnected = true;
+                player.reconnect_deadline = None;
+                game.spectators += 1;
+                return Ok((None, game.clone()));
+            }
             player
         } else {
             game.players
@@ -109,10 +124,10 @@ impl GameService {
         player.avatar = avatar.to_string();
         player.connected = true;
         player.connection_id = Some(connection_id);
+        player.reconnect_deadline = None;
         let seat = player.seat;
         game.empty_generation += 1;
         if game.players.iter().all(|player| player.connected) {
-            let now = Instant::now();
             if let Some(paused_at) = game.opening_paused_at.take() {
                 let pause_duration = now - paused_at;
                 game.opening_started = game.opening_started.map(|started| started + pause_duration);
@@ -120,7 +135,7 @@ impl GameService {
             }
             game.opening_started.get_or_insert(now);
         }
-        Ok((seat, game.clone()))
+        Ok((Some(seat), game.clone()))
     }
 
     pub async fn set_gaze(&self, id: &str, seat: usize, connection_id: u64, gaze: Gaze) -> bool {
@@ -209,7 +224,9 @@ impl GameService {
                     player.connected = false;
                     player.connection_id = None;
                     if game.opening_started.is_some() {
-                        game.opening_paused_at.get_or_insert_with(Instant::now);
+                        let now = Instant::now();
+                        game.opening_paused_at.get_or_insert(now);
+                        player.reconnect_deadline = Some(now + RECONNECT_GRACE);
                     }
                 }
                 None => game.spectators = game.spectators.saturating_sub(1),
@@ -223,10 +240,25 @@ impl GameService {
         }
     }
 
+    pub async fn expire_reconnect(&self, id: &str, seat: usize, deadline: Instant) -> bool {
+        let mut games = self.games.lock().await;
+        let Some(game) = games.get_mut(id) else {
+            return false;
+        };
+        let player = &mut game.players[seat - 1];
+        if player.reconnect_deadline != Some(deadline) || Instant::now() < deadline {
+            return false;
+        }
+        player.reconnect_deadline = None;
+        player.disconnected = true;
+        true
+    }
+
     pub async fn remove_if_empty(&self, id: &str, generation: u64) -> bool {
         let mut games = self.games.lock().await;
         let expired = games.get(id).is_some_and(|game| {
             game.empty_generation == generation
+                && game.opening_started.is_none()
                 && game.players.iter().all(|player| !player.connected)
         });
         if expired {
@@ -332,7 +364,7 @@ mod tests {
             .join_player(&game.id, Uuid::new_v4(), "Guest-two", "puppy", 2)
             .await
             .unwrap();
-        assert_eq!(seat, 2);
+        assert_eq!(seat, Some(2));
         assert!(
             service
                 .join_player(&game.id, Uuid::new_v4(), "Guest-three", "puppy", 3)
@@ -348,7 +380,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn last_player_starts_expiry_even_with_spectators() {
+    async fn started_room_remains_available_to_spectators_when_both_players_leave() {
         let service = service();
         let game = create(&service, &guest()).await;
         service
@@ -370,16 +402,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(empty.spectators, 1);
-        assert!(service.game_exists(&game.id).await);
         assert!(
-            service
+            !service
                 .remove_if_empty(&game.id, empty.empty_generation)
                 .await
         );
-        assert!(!service.game_exists(&game.id).await);
-        assert!(service.list_games().await.is_empty());
-        assert!(service.join_spectator(&game.id).await.is_err());
-        assert!(service.leave_connection(&game.id, None, 3).await.is_none());
+        assert!(service.join_spectator(&game.id).await.is_ok());
     }
 
     #[tokio::test]
@@ -401,7 +429,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(seat, 1);
+        assert_eq!(seat, Some(1));
         assert!(
             !service
                 .remove_if_empty(&game.id, first.empty_generation)
@@ -463,6 +491,8 @@ mod tests {
             .await
             .unwrap();
         let paused_at = paused.opening_paused_at.unwrap();
+        let deadline = paused.players[0].reconnect_deadline.unwrap();
+        assert_eq!(deadline - paused_at, Duration::from_secs(10));
         assert!(service.reveal_opponent_card(&game.id, 2, 2).await.is_none());
         assert!(
             service
@@ -475,8 +505,9 @@ mod tests {
             .join_player(&game.id, creator.user_id, "Guest-one", "puppy", 4)
             .await
             .unwrap();
-        assert_eq!(seat, 1);
+        assert_eq!(seat, Some(1));
         assert!(resumed.opening_paused_at.is_none());
+        assert!(!service.expire_reconnect(&game.id, 1, deadline).await);
         assert_eq!(
             resumed.opening_started.unwrap() - paused.opening_started.unwrap(),
             resumed.dealt_at.unwrap() - paused.dealt_at.unwrap()
@@ -494,7 +525,7 @@ mod tests {
             .join_player(&game.id, creator.user_id, "Guest-one", "puppy", 5)
             .await
             .unwrap();
-        assert_eq!(seat, 1);
+        assert_eq!(seat, Some(1));
         assert!(
             service
                 .leave_connection(&game.id, Some(1), 4)
@@ -504,6 +535,59 @@ mod tests {
         assert!(!service.set_gaze(&game.id, 1, 4, Gaze::Table).await);
         assert!(service.set_gaze(&game.id, 1, 5, Gaze::Table).await);
         assert!(!service.start_initial_deal(&game.id, 1, 5).await);
+    }
+
+    #[tokio::test]
+    async fn expired_players_can_only_join_as_spectators() {
+        let service = service();
+        let creator = guest();
+        let opponent = guest();
+        let game = create(&service, &creator).await;
+        service
+            .join_player(&game.id, opponent.user_id, "Opponent", "puppy", 2)
+            .await
+            .unwrap();
+        service
+            .leave_connection(&game.id, Some(1), 1)
+            .await
+            .unwrap();
+        service
+            .leave_connection(&game.id, Some(2), 2)
+            .await
+            .unwrap();
+        let deadline = Instant::now();
+        for player in &mut service
+            .games
+            .lock()
+            .await
+            .get_mut(&game.id)
+            .unwrap()
+            .players
+        {
+            player.reconnect_deadline = Some(deadline);
+        }
+        assert!(service.expire_reconnect(&game.id, 1, deadline).await);
+        assert!(!service.expire_reconnect(&game.id, 1, deadline).await);
+        assert!(service.get_game(&game.id).await.unwrap().players[0].disconnected);
+
+        // Admission must enforce the deadline even if the expiry task has not run.
+        for (profile, connection_id) in [(&creator, 3), (&opponent, 4)] {
+            let (seat, game) = service
+                .join_player(
+                    &game.id,
+                    profile.user_id,
+                    &profile.display_name,
+                    &profile.avatar,
+                    connection_id,
+                )
+                .await
+                .unwrap();
+            assert_eq!(seat, None);
+            assert!(game.players.iter().all(|player| !player.connected));
+        }
+        let game = service.get_game(&game.id).await.unwrap();
+        assert_eq!(game.spectators, 2);
+        assert!(game.players.iter().all(|player| player.disconnected));
     }
 
     #[tokio::test]
@@ -518,7 +602,7 @@ mod tests {
             .join_player(&game.id, Uuid::new_v4(), "Replacement", "puppy", 2)
             .await
             .unwrap();
-        assert_eq!(seat, 1);
+        assert_eq!(seat, Some(1));
         assert!(
             !service
                 .remove_if_empty(&game.id, empty.empty_generation)

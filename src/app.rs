@@ -18,13 +18,12 @@ use tokio::sync::{Mutex, broadcast};
 use crate::{
     log::{log_activity, log_request},
     models::{CreateGame, Game, Role, ServerEvent},
-    service::GameService,
+    service::{GameService, RECONNECT_GRACE},
     state::{AppState, GameUpdates, Games, GuestProfile, NEXT_ACTIVITY_ID},
 };
 use uuid::Uuid;
 
 const MAX_GAME_NAME_LENGTH: usize = 40;
-const RECONNECT_GRACE: Duration = Duration::from_secs(10);
 const SESSION_COOKIE_NAME: &str = "poker_session";
 
 pub async fn run() {
@@ -400,7 +399,7 @@ async fn handle_connection(
                 )
                 .await
             {
-                Ok((seat, game)) => Ok((Some(seat), game)),
+                Ok((seat, game)) => Ok((seat, game)),
                 Err(message) => Err(message),
             },
             Role::Spectator => match service.join_spectator(&id).await {
@@ -440,7 +439,11 @@ async fn handle_connection(
         .opening_paused_at
         .unwrap_or_else(tokio::time::Instant::now);
     let event = ServerEvent::Joined {
-        role,
+        role: if seat.is_some() {
+            Role::Player
+        } else {
+            Role::Spectator
+        },
         seat,
         opening_elapsed_ms: snapshot
             .opening_started
@@ -579,10 +582,14 @@ async fn handle_connection(
         if let Some(channel) = state.game_updates.lock().await.get(&id) {
             let _ = channel.send(());
         }
-        if seat.is_some() && game.players.iter().all(|player| !player.connected) {
+        if let Some(seat) = seat {
             let state = state.clone();
             let id = id.clone();
-            tokio::spawn(expire_empty_game(state, id, game.empty_generation));
+            if let Some(deadline) = game.players[seat - 1].reconnect_deadline {
+                tokio::spawn(expire_player_reconnect(state, id, seat, deadline));
+            } else if game.players.iter().all(|player| !player.connected) {
+                tokio::spawn(expire_empty_game(state, id, game.empty_generation));
+            }
         }
     }
     activity("game_left", seat, serde_json::json!({}));
@@ -591,6 +598,23 @@ async fn handle_connection(
         seat,
         serde_json::json!({"reason": disconnect_reason}),
     );
+}
+
+async fn expire_player_reconnect(
+    state: AppState,
+    id: String,
+    seat: usize,
+    deadline: tokio::time::Instant,
+) {
+    tokio::time::sleep_until(deadline).await;
+    if GameService::new(state.games.clone())
+        .expire_reconnect(&id, seat, deadline)
+        .await
+    {
+        if let Some(channel) = state.game_updates.lock().await.get(&id) {
+            let _ = channel.send(());
+        }
+    }
 }
 
 async fn expire_empty_game(state: AppState, id: String, generation: u64) {
