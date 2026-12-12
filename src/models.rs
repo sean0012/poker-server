@@ -6,6 +6,7 @@ use uuid::Uuid;
 pub enum Gaze {
     Opponent,
     Table,
+    Deck,
 }
 
 #[derive(Clone, Serialize)]

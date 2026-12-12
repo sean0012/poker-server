@@ -258,7 +258,6 @@ impl GameService {
         let mut games = self.games.lock().await;
         let expired = games.get(id).is_some_and(|game| {
             game.empty_generation == generation
-                && game.opening_started.is_none()
                 && game.players.iter().all(|player| !player.connected)
         });
         if expired {
@@ -380,7 +379,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn started_room_remains_available_to_spectators_when_both_players_leave() {
+    async fn started_room_can_be_removed_when_both_players_leave() {
         let service = service();
         let game = create(&service, &guest()).await;
         service
@@ -403,11 +402,11 @@ mod tests {
             .unwrap();
         assert_eq!(empty.spectators, 1);
         assert!(
-            !service
+            service
                 .remove_if_empty(&game.id, empty.empty_generation)
                 .await
         );
-        assert!(service.join_spectator(&game.id).await.is_ok());
+        assert!(service.join_spectator(&game.id).await.is_err());
     }
 
     #[tokio::test]
@@ -534,6 +533,12 @@ mod tests {
         );
         assert!(!service.set_gaze(&game.id, 1, 4, Gaze::Table).await);
         assert!(service.set_gaze(&game.id, 1, 5, Gaze::Table).await);
+        assert!(service.set_gaze(&game.id, 1, 5, Gaze::Deck).await);
+        assert_eq!(
+            serde_json::to_value(service.get_game(&game.id).await.unwrap()).unwrap()["players"][0]
+                ["gaze"],
+            "deck"
+        );
         assert!(!service.start_initial_deal(&game.id, 1, 5).await);
     }
 

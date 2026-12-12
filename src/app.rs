@@ -583,12 +583,20 @@ async fn handle_connection(
             let _ = channel.send(());
         }
         if let Some(seat) = seat {
-            let state = state.clone();
-            let id = id.clone();
             if let Some(deadline) = game.players[seat - 1].reconnect_deadline {
-                tokio::spawn(expire_player_reconnect(state, id, seat, deadline));
-            } else if game.players.iter().all(|player| !player.connected) {
-                tokio::spawn(expire_empty_game(state, id, game.empty_generation));
+                tokio::spawn(expire_player_reconnect(
+                    state.clone(),
+                    id.clone(),
+                    seat,
+                    deadline,
+                ));
+            }
+            if game.players.iter().all(|player| !player.connected) {
+                tokio::spawn(expire_empty_game(
+                    state.clone(),
+                    id.clone(),
+                    game.empty_generation,
+                ));
             }
         }
     }
@@ -698,13 +706,22 @@ mod tests {
             .await
             .unwrap();
         let (sender, mut receiver) = broadcast::channel(32);
+        service
+            .join_player(&game.id, Uuid::new_v4(), "Opponent", "puppy", 2)
+            .await
+            .unwrap();
+        service.join_spectator(&game.id).await.unwrap();
         state
             .game_updates
             .lock()
             .await
             .insert(game.id.clone(), sender);
-        let empty = service
+        service
             .leave_connection(&game.id, Some(1), 1)
+            .await
+            .unwrap();
+        let empty = service
+            .leave_connection(&game.id, Some(2), 2)
             .await
             .unwrap();
         let expiry = tokio::spawn(expire_empty_game(
