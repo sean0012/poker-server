@@ -19,7 +19,7 @@ use crate::{
     log::{log_activity, log_request},
     models::{CreateGame, Game, Role, ServerEvent},
     service::{GameService, RECONNECT_GRACE},
-    state::{AppState, GameUpdates, Games, GuestProfile, NEXT_ACTIVITY_ID},
+    state::{AppState, GameUpdates, Games, GuestProfile, LobbyUpdate, NEXT_ACTIVITY_ID},
 };
 use uuid::Uuid;
 
@@ -46,12 +46,14 @@ pub async fn run() {
     let state = AppState {
         games,
         game_updates: updates,
+        lobby_updates: broadcast::channel(32).0,
         database,
     };
 
     let app = Router::new()
         .route("/session", axum::routing::post(create_or_restore_session))
         .route("/games", get(list_games))
+        .route("/games/live", get(watch_games))
         .route("/games/create", get(create_game))
         .route("/games/{game}", get(get_game_info))
         .route("/games/{game}/player", get(join_as_player))
@@ -261,6 +263,7 @@ async fn create_game(
         };
         match result {
             Ok(game) => {
+                let _ = state.lobby_updates.send(LobbyUpdate::Rooms);
                 log_activity(
                     "game_created",
                     serde_json::json!({
@@ -304,6 +307,87 @@ fn validate_game(input: &CreateGame) -> Result<(), &'static str> {
 async fn list_games(State(state): State<AppState>) -> Json<Vec<Game>> {
     let service = GameService::new(state.games);
     Json(service.list_games().await)
+}
+
+async fn watch_games(State(state): State<AppState>, ws: WebSocketUpgrade) -> Response {
+    ws.on_upgrade(move |socket| stream_games(socket, state))
+}
+
+async fn stream_games(mut socket: WebSocket, state: AppState) {
+    let mut updates = state.lobby_updates.subscribe();
+    let service = GameService::new(state.games.clone());
+    let mut spectators = HashMap::new();
+    let mut spectators_dirty = false;
+    let period = Duration::from_secs(5);
+    let mut batches = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    batches.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    if send_game_list(&mut socket, &service, &mut spectators, true)
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    loop {
+        let include_spectators = tokio::select! {
+            message = socket.recv() => match message {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                _ => continue,
+            },
+            update = updates.recv() => match update {
+                Ok(LobbyUpdate::Rooms) => false,
+                Ok(LobbyUpdate::Spectators) => {
+                    spectators_dirty = true;
+                    continue;
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    spectators_dirty = true;
+                    false
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+            _ = batches.tick() => {
+                if !std::mem::take(&mut spectators_dirty) {
+                    continue;
+                }
+                true
+            }
+        };
+        if send_game_list(&mut socket, &service, &mut spectators, include_spectators)
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
+async fn send_game_list(
+    socket: &mut WebSocket,
+    service: &GameService,
+    spectators: &mut HashMap<String, usize>,
+    include_spectators: bool,
+) -> Result<(), axum::Error> {
+    let mut games = service.list_games().await;
+    preserve_spectator_counts(&mut games, spectators, include_spectators);
+    let text = serde_json::to_string(&games).expect("Game list serialization failed");
+    socket.send(Message::Text(text.into())).await
+}
+
+fn preserve_spectator_counts(
+    games: &mut [Game],
+    spectators: &mut HashMap<String, usize>,
+    include_spectators: bool,
+) {
+    for game in games.iter_mut() {
+        if !include_spectators {
+            game.spectators = spectators.get(&game.id).copied().unwrap_or(0);
+        }
+    }
+    *spectators = games
+        .iter()
+        .map(|game| (game.id.clone(), game.spectators))
+        .collect();
 }
 
 async fn get_game_info(
@@ -384,6 +468,7 @@ async fn handle_connection(
             .subscribe()
     };
 
+    let joining_existing_game = created_game.is_none();
     let admission = if let Some(game) = created_game {
         Ok((Some(1), game))
     } else {
@@ -435,6 +520,13 @@ async fn handle_connection(
     };
 
     activity("game_joined", seat, serde_json::json!({}));
+    if joining_existing_game {
+        let _ = state.lobby_updates.send(if seat.is_some() {
+            LobbyUpdate::Rooms
+        } else {
+            LobbyUpdate::Spectators
+        });
+    }
     let opening_now = snapshot
         .opening_paused_at
         .unwrap_or_else(tokio::time::Instant::now);
@@ -601,6 +693,11 @@ async fn handle_connection(
         .leave_connection(&id, seat, connection_id)
         .await
     {
+        let _ = state.lobby_updates.send(if seat.is_some() {
+            LobbyUpdate::Rooms
+        } else {
+            LobbyUpdate::Spectators
+        });
         if let Some(channel) = state.game_updates.lock().await.get(&id) {
             let _ = channel.send(());
         }
@@ -656,6 +753,7 @@ async fn expire_empty_game(state: AppState, id: String, generation: u64) {
         .await
     {
         channels.remove(&id);
+        let _ = state.lobby_updates.send(LobbyUpdate::Rooms);
         log_activity("game_deleted", serde_json::json!({"game": id}));
     }
 }
@@ -708,6 +806,7 @@ mod tests {
         let state = AppState {
             games: Arc::new(Mutex::new(HashMap::new())),
             game_updates: Arc::new(Mutex::new(HashMap::new())),
+            lobby_updates: broadcast::channel(32).0,
             database: PgPoolOptions::new()
                 .connect_lazy("postgres://localhost/unused")
                 .unwrap(),
@@ -731,11 +830,22 @@ mod tests {
             .await
             .unwrap();
         let (sender, mut receiver) = broadcast::channel(32);
+        let mut lobby = state.lobby_updates.subscribe();
+        let mut published_spectators = HashMap::new();
+        let mut snapshot = service.list_games().await;
+        preserve_spectator_counts(&mut snapshot, &mut published_spectators, true);
         service
             .join_player(&game.id, Uuid::new_v4(), "Opponent", "puppy", 2)
             .await
             .unwrap();
         service.join_spectator(&game.id).await.unwrap();
+        let mut snapshot = service.list_games().await;
+        preserve_spectator_counts(&mut snapshot, &mut published_spectators, false);
+        assert!(snapshot[0].players[1].connected);
+        assert_eq!(snapshot[0].spectators, 0);
+        let mut snapshot = service.list_games().await;
+        preserve_spectator_counts(&mut snapshot, &mut published_spectators, true);
+        assert_eq!(snapshot[0].spectators, 1);
         state
             .game_updates
             .lock()
@@ -758,6 +868,7 @@ mod tests {
         assert!(service.game_exists(&game.id).await);
         assert_eq!(RECONNECT_GRACE, Duration::from_secs(10));
         expiry.await.unwrap();
+        assert!(matches!(lobby.try_recv(), Ok(LobbyUpdate::Rooms)));
         assert!(!service.game_exists(&game.id).await);
         assert!(!state.game_updates.lock().await.contains_key(&game.id));
         assert!(matches!(

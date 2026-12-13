@@ -9,6 +9,12 @@ use crate::models::Game;
 pub type Games = Arc<Mutex<HashMap<String, Game>>>;
 pub type GameUpdates = Arc<Mutex<HashMap<String, broadcast::Sender<()>>>>;
 
+#[derive(Clone, Copy)]
+pub enum LobbyUpdate {
+    Rooms,
+    Spectators,
+}
+
 #[derive(Clone)]
 pub struct GuestProfile {
     pub user_id: Uuid,
@@ -20,6 +26,7 @@ pub struct GuestProfile {
 pub struct AppState {
     pub games: Games,
     pub game_updates: GameUpdates,
+    pub lobby_updates: broadcast::Sender<LobbyUpdate>,
     pub database: PgPool,
 }
 
