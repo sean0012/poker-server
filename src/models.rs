@@ -54,6 +54,7 @@ pub struct Game {
     pub opening_paused_at: Option<tokio::time::Instant>,
     pub id: String,
     pub name: String,
+    pub creator_display_name: String,
     pub deck_size: u32,
     pub remaining_cards: u32,
     pub players: [Player; 2],

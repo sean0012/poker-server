@@ -43,6 +43,7 @@ impl GameService {
             opening_paused_at: None,
             id: id.clone(),
             name: name.clone(),
+            creator_display_name: creator.display_name.clone(),
             deck_size: input.deck_size,
             remaining_cards: input.deck_size,
             players: std::array::from_fn(|index| Player {
@@ -936,6 +937,12 @@ mod tests {
             !service
                 .remove_if_empty(&game.id, empty.empty_generation)
                 .await
+        );
+        let listed = service.list_games().await.pop().unwrap();
+        assert_eq!(listed.creator_display_name, game.creator_display_name);
+        assert_eq!(
+            listed.players[0].display_name.as_deref(),
+            Some("Replacement")
         );
     }
 }
