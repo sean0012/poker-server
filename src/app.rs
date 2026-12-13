@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 const MAX_GAME_NAME_LENGTH: usize = 40;
 const SESSION_COOKIE_NAME: &str = "poker_session";
+const EXIT_ROOM_CLOSE_CODE: u16 = 4000;
 
 pub async fn run() {
     dotenvy::dotenv().ok();
@@ -625,8 +626,12 @@ async fn handle_connection(
                                 _ => {}
                             }
                         }
-                        if matches!(message, Message::Close(_)) {
-                            disconnect_reason = "client_close";
+                        if let Message::Close(frame) = message {
+                            disconnect_reason = if frame.is_some_and(|frame| frame.code == EXIT_ROOM_CLOSE_CODE) {
+                                "explicit_leave"
+                            } else {
+                                "client_close"
+                            };
                             break;
                         }
                             }
@@ -690,7 +695,12 @@ async fn handle_connection(
     }
 
     if let Some(game) = GameService::new(state.games.clone())
-        .leave_connection(&id, seat, connection_id)
+        .leave_connection(
+            &id,
+            seat,
+            connection_id,
+            disconnect_reason == "explicit_leave",
+        )
         .await
     {
         let _ = state.lobby_updates.send(if seat.is_some() {
@@ -852,11 +862,11 @@ mod tests {
             .await
             .insert(game.id.clone(), sender);
         service
-            .leave_connection(&game.id, Some(1), 1)
+            .leave_connection(&game.id, Some(1), 1, false)
             .await
             .unwrap();
         let empty = service
-            .leave_connection(&game.id, Some(2), 2)
+            .leave_connection(&game.id, Some(2), 2, false)
             .await
             .unwrap();
         let expiry = tokio::spawn(expire_empty_game(

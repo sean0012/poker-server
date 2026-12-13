@@ -8,6 +8,9 @@ use uuid::Uuid;
 
 pub const RECONNECT_GRACE: Duration = Duration::from_secs(10);
 const CHIPS_PER_STACK: u32 = 10;
+const OPENING_BREAK_MS: u64 = 3000;
+const PREVIEW_FADE_MS: u64 = 350;
+const SHUFFLE_MS: u64 = 800;
 // The Pixi betting zone fits four rows of four stacks per player, including the ante.
 const BETTING_ZONE_CAPACITY: u32 = 16 * CHIPS_PER_STACK;
 
@@ -39,6 +42,9 @@ impl GameService {
             empty_generation: 0,
             deck: None,
             opening_started: None,
+            opening_round: 0,
+            restart_opening: false,
+            ante_at: None,
             dealt_at: None,
             opening_paused_at: None,
             id: id.clone(),
@@ -55,6 +61,7 @@ impl GameService {
                 avatar: "puppy".to_string(),
                 connected: false,
                 disconnected: false,
+                left: false,
                 initial_chips: input.initial_chips[index],
                 current_chips: input.initial_chips[index],
                 held_chip_stack: None,
@@ -105,7 +112,7 @@ impl GameService {
             .iter_mut()
             .find(|player| player.user_id == Some(user_id))
         {
-            if player.disconnected
+            if (game.opening_started.is_some() && player.disconnected)
                 || player
                     .reconnect_deadline
                     .is_some_and(|deadline| now >= deadline)
@@ -133,14 +140,35 @@ impl GameService {
         player.display_name = Some(display_name.to_string());
         player.avatar = avatar.to_string();
         player.connected = true;
+        player.disconnected = false;
+        player.left = false;
         player.connection_id = Some(connection_id);
         player.reconnect_deadline = None;
         let seat = player.seat;
         game.empty_generation += 1;
         if game.players.iter().all(|player| player.connected) {
-            if let Some(paused_at) = game.opening_paused_at.take() {
+            if game.restart_opening {
+                game.restart_opening = false;
+                game.opening_round += 1;
+                game.opening_started = Some(now);
+                game.opening_paused_at = None;
+                game.ante_at = None;
+                game.dealt_at = None;
+                game.deck = None;
+                game.remaining_cards = game.deck_size;
+                game.pot = 0;
+                game.bets.clear();
+                game.history.clear();
+                for player in &mut game.players {
+                    player.current_chips = player.initial_chips;
+                    player.held_chip_stack = None;
+                    player.chip_stack_rotations.clear();
+                    player.gaze = Gaze::Opponent;
+                }
+            } else if let Some(paused_at) = game.opening_paused_at.take() {
                 let pause_duration = now - paused_at;
                 game.opening_started = game.opening_started.map(|started| started + pause_duration);
+                game.ante_at = game.ante_at.map(|ante| ante + pause_duration);
                 game.dealt_at = game.dealt_at.map(|dealt| dealt + pause_duration);
             }
             game.opening_started.get_or_insert(now);
@@ -172,18 +200,29 @@ impl GameService {
             return false;
         };
         let preview_ms = u64::from(game.deck_size.div_ceil(40)) * 3000;
-        let stack_ms = 650 + u64::from(game.deck_size.min(40) - 1) * 18;
         if game.dealt_at.is_some()
             || game.players[seat - 1].connection_id != Some(connection_id)
             || !game.players.iter().all(|player| player.connected)
-            || started.elapsed() < Duration::from_millis(preview_ms + stack_ms + 720)
+            || started.elapsed()
+                < Duration::from_millis(
+                    preview_ms + PREVIEW_FADE_MS + SHUFFLE_MS + 2 * OPENING_BREAK_MS,
+                )
         {
             return false;
         }
 
-        let mut deck: Vec<_> = (0..game.deck_size).collect();
-        deck.shuffle(&mut rand::rng());
-        game.deck = Some(deck.into());
+        if let Some(ante_at) = game.ante_at {
+            if ante_at.elapsed() < Duration::from_millis(OPENING_BREAK_MS) {
+                return false;
+            }
+            let mut deck: Vec<_> = (0..game.deck_size).collect();
+            deck.shuffle(&mut rand::rng());
+            game.deck = Some(deck.into());
+            game.remaining_cards -= 2;
+            game.dealt_at = Some(Instant::now());
+            return true;
+        }
+
         for player in &mut game.players {
             player.current_chips -= 1;
             // The ante removes one chip from the last reserve stack.
@@ -201,8 +240,7 @@ impl GameService {
             }
         }
         game.pot += 2;
-        game.remaining_cards -= 2;
-        game.dealt_at = Some(Instant::now());
+        game.ante_at = Some(Instant::now());
         true
     }
 
@@ -345,7 +383,7 @@ impl GameService {
         let Some(offset) = stack.checked_mul(CHIPS_PER_STACK) else {
             return 0;
         };
-        let available = player.initial_chips - u32::from(game.dealt_at.is_some());
+        let available = player.initial_chips - u32::from(game.ante_at.is_some());
         let spent: u32 = game
             .bets
             .iter()
@@ -367,6 +405,7 @@ impl GameService {
         id: &str,
         seat: Option<usize>,
         connection_id: u64,
+        explicit: bool,
     ) -> Option<Game> {
         let mut games = self.games.lock().await;
 
@@ -380,10 +419,15 @@ impl GameService {
                     player.connected = false;
                     player.connection_id = None;
                     player.held_chip_stack = None;
+                    player.left = explicit;
+                    player.reconnect_deadline = None;
                     if game.opening_started.is_some() {
+                        game.restart_opening |= explicit;
                         let now = Instant::now();
                         game.opening_paused_at.get_or_insert(now);
-                        player.reconnect_deadline = Some(now + RECONNECT_GRACE);
+                        if !explicit {
+                            player.reconnect_deadline = Some(now + RECONNECT_GRACE);
+                        }
                     }
                 }
                 None => game.spectators = game.spectators.saturating_sub(1),
@@ -457,6 +501,12 @@ mod tests {
             .unwrap()
     }
 
+    async fn finish_ante_wait(service: &GameService, id: &str) {
+        service.games.lock().await.get_mut(id).unwrap().ante_at =
+            Some(Instant::now() - Duration::from_millis(OPENING_BREAK_MS));
+        assert!(service.start_initial_deal(id, 1, 1).await);
+    }
+
     #[tokio::test]
     async fn opening_bets_once_and_only_reveals_after_deal() {
         let service = service();
@@ -474,8 +524,13 @@ mod tests {
             .await
             .get_mut(&game.id)
             .unwrap()
-            .opening_started = Some(Instant::now() - Duration::from_secs(10));
+            .opening_started = Some(Instant::now() - Duration::from_secs(20));
         assert!(service.start_initial_deal(&game.id, 1, 1).await);
+        let ante = service.get_game(&game.id).await.unwrap();
+        assert_eq!(ante.pot, 2);
+        assert_eq!(ante.remaining_cards, 20);
+        assert!(!service.start_initial_deal(&game.id, 1, 1).await);
+        finish_ante_wait(&service, &game.id).await;
         assert!(!service.start_initial_deal(&game.id, 1, 1).await);
         let game = service.get_game(&game.id).await.unwrap();
         assert_eq!(game.pot, 2);
@@ -519,8 +574,9 @@ mod tests {
             .await
             .get_mut(&game.id)
             .unwrap()
-            .opening_started = Some(Instant::now() - Duration::from_secs(10));
+            .opening_started = Some(Instant::now() - Duration::from_secs(20));
         assert!(service.start_initial_deal(&game.id, 1, 1).await);
+        finish_ante_wait(&service, &game.id).await;
         assert!(service.place_bet(&game.id, 1, 1, 0, 1).await.is_err());
         service
             .games
@@ -540,7 +596,7 @@ mod tests {
         assert_ne!(first.is_ok(), second.is_ok());
         assert!(service.place_bet(&game.id, 2, 2, 1, 4).await.is_ok());
         service
-            .leave_connection(&game.id, Some(2), 2)
+            .leave_connection(&game.id, Some(2), 2, false)
             .await
             .unwrap();
         assert!(service.place_bet(&game.id, 1, 1, 0, 4).await.is_err());
@@ -603,7 +659,7 @@ mod tests {
         assert!(!service.set_held_chip_stack(&game.id, 1, 1, Some(1)).await);
         assert!(service.set_held_chip_stack(&game.id, 1, 3, Some(1)).await);
         let disconnected = service
-            .leave_connection(&game.id, Some(1), 3)
+            .leave_connection(&game.id, Some(1), 3, false)
             .await
             .unwrap();
         assert!(disconnected.players[0].held_chip_stack.is_none());
@@ -653,8 +709,9 @@ mod tests {
             .await
             .get_mut(&game.id)
             .unwrap()
-            .opening_started = Some(Instant::now() - Duration::from_secs(10));
+            .opening_started = Some(Instant::now() - Duration::from_secs(20));
         assert!(service.start_initial_deal(&game.id, 1, 1).await);
+        finish_ante_wait(&service, &game.id).await;
         assert_eq!(
             service.get_game(&game.id).await.unwrap().players[0].chip_stack_rotations[&9],
             angles[..9]
@@ -713,7 +770,7 @@ mod tests {
             .unwrap();
         service.join_spectator(&game.id).await.unwrap();
         let remaining = service
-            .leave_connection(&game.id, Some(1), 1)
+            .leave_connection(&game.id, Some(1), 1, false)
             .await
             .unwrap();
         assert!(
@@ -722,7 +779,7 @@ mod tests {
                 .await
         );
         let empty = service
-            .leave_connection(&game.id, Some(2), 2)
+            .leave_connection(&game.id, Some(2), 2, false)
             .await
             .unwrap();
         assert_eq!(empty.spectators, 1);
@@ -740,7 +797,7 @@ mod tests {
         let creator = guest();
         let game = create(&service, &creator).await;
         let first = service
-            .leave_connection(&game.id, Some(1), 1)
+            .leave_connection(&game.id, Some(1), 1, false)
             .await
             .unwrap();
         let (seat, _) = service
@@ -760,7 +817,7 @@ mod tests {
                 .await
         );
         let second = service
-            .leave_connection(&game.id, Some(1), 2)
+            .leave_connection(&game.id, Some(1), 2, false)
             .await
             .unwrap();
         assert!(
@@ -780,11 +837,14 @@ mod tests {
         let service = service();
         let game = create(&service, &guest()).await;
         let empty = service
-            .leave_connection(&game.id, Some(1), 1)
+            .leave_connection(&game.id, Some(1), 1, false)
             .await
             .unwrap();
         service.join_spectator(&game.id).await.unwrap();
-        service.leave_connection(&game.id, None, 3).await.unwrap();
+        service
+            .leave_connection(&game.id, None, 3, false)
+            .await
+            .unwrap();
         assert!(
             service
                 .remove_if_empty(&game.id, empty.empty_generation)
@@ -807,11 +867,12 @@ mod tests {
             .await
             .get_mut(&game.id)
             .unwrap()
-            .opening_started = Some(Instant::now() - Duration::from_secs(10));
+            .opening_started = Some(Instant::now() - Duration::from_secs(20));
         assert!(service.start_initial_deal(&game.id, 1, 1).await);
+        finish_ante_wait(&service, &game.id).await;
 
         let paused = service
-            .leave_connection(&game.id, Some(1), 1)
+            .leave_connection(&game.id, Some(1), 1, false)
             .await
             .unwrap();
         let paused_at = paused.opening_paused_at.unwrap();
@@ -852,7 +913,7 @@ mod tests {
         assert_eq!(seat, Some(1));
         assert!(
             service
-                .leave_connection(&game.id, Some(1), 4)
+                .leave_connection(&game.id, Some(1), 4, false)
                 .await
                 .is_none()
         );
@@ -868,6 +929,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn explicit_exit_restarts_the_opening_when_the_same_player_returns() {
+        let service = service();
+        let creator = guest();
+        let game = create(&service, &creator).await;
+        service
+            .join_player(&game.id, Uuid::new_v4(), "Opponent", "puppy", 2)
+            .await
+            .unwrap();
+        {
+            let mut games = service.games.lock().await;
+            games.get_mut(&game.id).unwrap().opening_started =
+                Some(Instant::now() - Duration::from_secs(20));
+        }
+        assert!(service.start_initial_deal(&game.id, 1, 1).await);
+        finish_ante_wait(&service, &game.id).await;
+        service
+            .games
+            .lock()
+            .await
+            .get_mut(&game.id)
+            .unwrap()
+            .dealt_at = Some(Instant::now() - Duration::from_secs(2));
+        assert!(service.place_bet(&game.id, 1, 1, 0, 3).await.is_ok());
+        let snapshot = service
+            .leave_connection(&game.id, Some(1), 1, true)
+            .await
+            .unwrap();
+        assert!(snapshot.players[0].left);
+        assert!(!snapshot.players[0].disconnected);
+        assert!(!snapshot.players[0].connected);
+        assert!(snapshot.players[0].reconnect_deadline.is_none());
+        assert_eq!(snapshot.pot, 5);
+        let (seat, rejoined) = service
+            .join_player(
+                &game.id,
+                creator.user_id,
+                &creator.display_name,
+                &creator.avatar,
+                3,
+            )
+            .await
+            .unwrap();
+        assert_eq!(seat, Some(1));
+        assert!(rejoined.players[0].connected);
+        assert!(!rejoined.players[0].left);
+        assert_eq!(rejoined.opening_round, snapshot.opening_round + 1);
+        assert!(rejoined.opening_started.is_some());
+        assert!(rejoined.opening_paused_at.is_none());
+        assert!(rejoined.ante_at.is_none());
+        assert!(rejoined.dealt_at.is_none());
+        assert!(rejoined.deck.is_none());
+        assert_eq!(rejoined.remaining_cards, rejoined.deck_size);
+        assert_eq!(rejoined.pot, 0);
+        assert!(rejoined.bets.is_empty());
+        assert!(
+            rejoined
+                .players
+                .iter()
+                .all(|player| player.current_chips == player.initial_chips)
+        );
+        assert_eq!(rejoined.spectators, 0);
+        assert!(!service.start_initial_deal(&game.id, 1, 3).await);
+    }
+
+    #[tokio::test]
     async fn expired_players_can_only_join_as_spectators() {
         let service = service();
         let creator = guest();
@@ -878,11 +1004,11 @@ mod tests {
             .await
             .unwrap();
         service
-            .leave_connection(&game.id, Some(1), 1)
+            .leave_connection(&game.id, Some(1), 1, false)
             .await
             .unwrap();
         service
-            .leave_connection(&game.id, Some(2), 2)
+            .leave_connection(&game.id, Some(2), 2, false)
             .await
             .unwrap();
         let deadline = Instant::now();
@@ -925,7 +1051,7 @@ mod tests {
         let service = service();
         let game = create(&service, &guest()).await;
         let empty = service
-            .leave_connection(&game.id, Some(1), 1)
+            .leave_connection(&game.id, Some(1), 1, false)
             .await
             .unwrap();
         let (seat, _) = service

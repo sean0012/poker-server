@@ -23,6 +23,7 @@ pub struct Player {
     pub avatar: String,
     pub connected: bool,
     pub disconnected: bool,
+    pub left: bool,
     pub initial_chips: u32,
     pub current_chips: u32,
     pub held_chip_stack: Option<u32>,
@@ -48,6 +49,11 @@ pub struct Game {
     pub deck: Option<std::sync::Arc<[u32]>>,
     #[serde(serialize_with = "serialize_opening_started")]
     pub opening_started: Option<tokio::time::Instant>,
+    pub opening_round: u64,
+    #[serde(skip_serializing)]
+    pub restart_opening: bool,
+    #[serde(skip_serializing)]
+    pub ante_at: Option<tokio::time::Instant>,
     #[serde(skip_serializing)]
     pub dealt_at: Option<tokio::time::Instant>,
     #[serde(skip_serializing)]
