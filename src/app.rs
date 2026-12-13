@@ -486,9 +486,31 @@ async fn handle_connection(
                         );
                         if let (Some(seat), Message::Text(text)) = (seat, &message) {
                             let service = GameService::new(state.games.clone());
-                            if let Ok(action) = serde_json::from_str::<GazeAction>(text.as_str()) {
-                                let GazeAction::SetGaze { gaze } = action;
-                                if service.set_gaze(&id, seat, connection_id, gaze).await {
+                            if let Ok(action) = serde_json::from_str::<PlayerAction>(text.as_str()) {
+                                let changed = match action {
+                                    PlayerAction::SetGaze { gaze } => {
+                                        service.set_gaze(&id, seat, connection_id, gaze).await
+                                    }
+                                    PlayerAction::SetHeldChipStack { stack } => {
+                                        service.set_held_chip_stack(&id, seat, connection_id, stack).await
+                                    }
+                                    PlayerAction::SetChipStackRotations { stack, rotations } => {
+                                        service.set_chip_stack_rotations(&id, seat, connection_id, stack, rotations).await
+                                    }
+                                    PlayerAction::PlaceBet { stack, count } => {
+                                        match service.place_bet(&id, seat, connection_id, stack, count).await {
+                                            Ok(()) => true,
+                                            Err(message) => {
+                                                if send_event(&mut socket, &ServerEvent::BetRejected { message }).await.is_err() {
+                                                    disconnect_reason = "send_error";
+                                                    break;
+                                                }
+                                                false
+                                            }
+                                        }
+                                    }
+                                };
+                                if changed {
                                     if let Some(channel) = state.game_updates.lock().await.get(&id) {
                                         let _ = channel.send(());
                                     }
@@ -646,8 +668,11 @@ async fn send_event(socket: &mut WebSocket, event: &ServerEvent) -> Result<(), a
 
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum GazeAction {
+enum PlayerAction {
     SetGaze { gaze: crate::models::Gaze },
+    SetHeldChipStack { stack: Option<u32> },
+    SetChipStackRotations { stack: u32, rotations: Vec<f64> },
+    PlaceBet { stack: u32, count: u32 },
 }
 
 type ApiError = (StatusCode, &'static str);

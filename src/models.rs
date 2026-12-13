@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -24,7 +25,19 @@ pub struct Player {
     pub disconnected: bool,
     pub initial_chips: u32,
     pub current_chips: u32,
+    pub held_chip_stack: Option<u32>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub chip_stack_rotations: HashMap<u32, Vec<f64>>,
     pub gaze: Gaze,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Bet {
+    pub seat: usize,
+    pub stack: u32,
+    pub count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rotations: Option<Vec<f64>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -46,6 +59,7 @@ pub struct Game {
     pub players: [Player; 2],
     pub spectators: usize,
     pub pot: u32,
+    pub bets: Vec<Bet>,
     pub history: Vec<String>,
 }
 
@@ -107,6 +121,9 @@ pub enum ServerEvent {
     },
     OpponentCard {
         card: u32,
+    },
+    BetRejected {
+        message: &'static str,
     },
     Error {
         message: &'static str,

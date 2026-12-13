@@ -1,5 +1,5 @@
 use crate::{
-    models::{CreateGame, Game, Gaze, Player},
+    models::{Bet, CreateGame, Game, Gaze, Player},
     state::{Games, GuestProfile},
 };
 use rand::seq::SliceRandom;
@@ -7,6 +7,9 @@ use tokio::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub const RECONNECT_GRACE: Duration = Duration::from_secs(10);
+const CHIPS_PER_STACK: u32 = 10;
+// The Pixi betting zone fits four rows of four stacks per player, including the ante.
+const BETTING_ZONE_CAPACITY: u32 = 16 * CHIPS_PER_STACK;
 
 #[derive(Clone)]
 pub struct GameService {
@@ -53,10 +56,13 @@ impl GameService {
                 disconnected: false,
                 initial_chips: input.initial_chips[index],
                 current_chips: input.initial_chips[index],
+                held_chip_stack: None,
+                chip_stack_rotations: Default::default(),
                 gaze: Gaze::Opponent,
             }),
             spectators: 0,
             pot: 0,
+            bets: Vec::new(),
             history: Vec::new(),
         };
 
@@ -119,6 +125,9 @@ impl GameService {
         if player.user_id != Some(user_id) {
             player.gaze = Gaze::Opponent;
         }
+        if player.connection_id != Some(connection_id) {
+            player.held_chip_stack = None;
+        }
         player.user_id = Some(user_id);
         player.display_name = Some(display_name.to_string());
         player.avatar = avatar.to_string();
@@ -176,6 +185,19 @@ impl GameService {
         game.deck = Some(deck.into());
         for player in &mut game.players {
             player.current_chips -= 1;
+            // The ante removes one chip from the last reserve stack.
+            let last_stack = (player.initial_chips - 1) / CHIPS_PER_STACK;
+            if player.current_chips.is_multiple_of(CHIPS_PER_STACK)
+                && player.held_chip_stack == Some(last_stack)
+            {
+                player.held_chip_stack = None;
+            }
+            if let Some(rotations) = player.chip_stack_rotations.get_mut(&last_stack) {
+                rotations.pop();
+                if rotations.is_empty() {
+                    player.chip_stack_rotations.remove(&last_stack);
+                }
+            }
         }
         game.pot += 2;
         game.remaining_cards -= 2;
@@ -197,6 +219,139 @@ impl GameService {
             return None;
         }
         game.opponent_card(seat, Instant::now())
+    }
+
+    pub async fn place_bet(
+        &self,
+        id: &str,
+        seat: usize,
+        connection_id: u64,
+        stack: u32,
+        count: u32,
+    ) -> Result<(), &'static str> {
+        let mut games = self.games.lock().await;
+        let game = games.get_mut(id).ok_or("Game not found")?;
+        let player = game
+            .players
+            .iter()
+            .find(|player| player.seat == seat && player.connection_id == Some(connection_id))
+            .ok_or("Player connection replaced")?;
+        if !game.players.iter().all(|player| player.connected)
+            || game.opponent_card(seat, Instant::now()).is_none()
+        {
+            return Err(
+                "Betting is unavailable until both players are connected and the cards are dealt.",
+            );
+        }
+        let stack_chips = Self::stack_chip_count(game, player, stack);
+        if count == 0 || count > player.current_chips || count > stack_chips {
+            return Err("The selected stack does not have enough chips.");
+        }
+        if player.initial_chips - player.current_chips + count > BETTING_ZONE_CAPACITY {
+            return Err("The betting zone is full.");
+        }
+
+        let player = &mut game.players[seat - 1];
+        if count == stack_chips && player.held_chip_stack == Some(stack) {
+            player.held_chip_stack = None;
+        }
+        let rotations = player
+            .chip_stack_rotations
+            .get_mut(&stack)
+            .map(|rotations| rotations.split_off(rotations.len() - count as usize));
+        if player
+            .chip_stack_rotations
+            .get(&stack)
+            .is_some_and(Vec::is_empty)
+        {
+            player.chip_stack_rotations.remove(&stack);
+        }
+        player.current_chips -= count;
+        game.pot += count;
+        game.bets.push(Bet {
+            seat,
+            stack,
+            count,
+            rotations,
+        });
+        Ok(())
+    }
+
+    pub async fn set_held_chip_stack(
+        &self,
+        id: &str,
+        seat: usize,
+        connection_id: u64,
+        stack: Option<u32>,
+    ) -> bool {
+        let mut games = self.games.lock().await;
+        let Some(game) = games.get_mut(id) else {
+            return false;
+        };
+        let Some(player) = game.players.iter().find(|player| {
+            player.seat == seat && player.connection_id == Some(connection_id) && player.connected
+        }) else {
+            return false;
+        };
+        if player.held_chip_stack == stack
+            || stack.is_some_and(|stack| {
+                game.opening_started.is_none() || Self::stack_chip_count(game, player, stack) == 0
+            })
+        {
+            return false;
+        }
+        game.players[seat - 1].held_chip_stack = stack;
+        true
+    }
+
+    pub async fn set_chip_stack_rotations(
+        &self,
+        id: &str,
+        seat: usize,
+        connection_id: u64,
+        stack: u32,
+        mut rotations: Vec<f64>,
+    ) -> bool {
+        let mut games = self.games.lock().await;
+        let Some(game) = games.get_mut(id) else {
+            return false;
+        };
+        let Some(player) = game.players.iter().find(|player| {
+            player.seat == seat && player.connection_id == Some(connection_id) && player.connected
+        }) else {
+            return false;
+        };
+        if game.opening_started.is_none()
+            || rotations.is_empty()
+            || rotations.len() != Self::stack_chip_count(game, player, stack) as usize
+            || !rotations.iter().all(|angle| angle.is_finite())
+        {
+            return false;
+        }
+        for angle in &mut rotations {
+            *angle = angle.rem_euclid(std::f64::consts::TAU);
+        }
+        if player.chip_stack_rotations.get(&stack) == Some(&rotations) {
+            return false;
+        }
+        game.players[seat - 1]
+            .chip_stack_rotations
+            .insert(stack, rotations);
+        true
+    }
+
+    fn stack_chip_count(game: &Game, player: &Player, stack: u32) -> u32 {
+        let Some(offset) = stack.checked_mul(CHIPS_PER_STACK) else {
+            return 0;
+        };
+        let available = player.initial_chips - u32::from(game.dealt_at.is_some());
+        let spent: u32 = game
+            .bets
+            .iter()
+            .filter(|bet| bet.seat == player.seat && bet.stack == stack)
+            .map(|bet| bet.count)
+            .sum();
+        available.saturating_sub(offset).min(CHIPS_PER_STACK) - spent
     }
 
     pub async fn join_spectator(&self, id: &str) -> Result<Game, &'static str> {
@@ -223,6 +378,7 @@ impl GameService {
                     }
                     player.connected = false;
                     player.connection_id = None;
+                    player.held_chip_stack = None;
                     if game.opening_started.is_some() {
                         let now = Instant::now();
                         game.opening_paused_at.get_or_insert(now);
@@ -345,6 +501,174 @@ mod tests {
             service.reveal_opponent_card(&game.id, 2, 2).await,
             Some(deck[0])
         );
+    }
+
+    #[tokio::test]
+    async fn accepted_bets_update_the_pot_and_both_players_without_overspending_a_stack() {
+        let service = service();
+        let game = create(&service, &guest()).await;
+        service
+            .join_player(&game.id, Uuid::new_v4(), "Opponent", "puppy", 2)
+            .await
+            .unwrap();
+        assert!(service.place_bet(&game.id, 1, 1, 0, 1).await.is_err());
+        service
+            .games
+            .lock()
+            .await
+            .get_mut(&game.id)
+            .unwrap()
+            .opening_started = Some(Instant::now() - Duration::from_secs(10));
+        assert!(service.start_initial_deal(&game.id, 1, 1).await);
+        assert!(service.place_bet(&game.id, 1, 1, 0, 1).await.is_err());
+        service
+            .games
+            .lock()
+            .await
+            .get_mut(&game.id)
+            .unwrap()
+            .dealt_at = Some(Instant::now() - Duration::from_secs(2));
+
+        assert!(service.place_bet(&game.id, 1, 2, 0, 1).await.is_err());
+        assert!(service.place_bet(&game.id, 1, 1, 0, 0).await.is_err());
+        assert!(service.place_bet(&game.id, 1, 1, 9, 10).await.is_err());
+        let (first, second) = tokio::join!(
+            service.place_bet(&game.id, 1, 1, 0, 6),
+            service.place_bet(&game.id, 1, 1, 0, 6)
+        );
+        assert_ne!(first.is_ok(), second.is_ok());
+        assert!(service.place_bet(&game.id, 2, 2, 1, 4).await.is_ok());
+        service
+            .leave_connection(&game.id, Some(2), 2)
+            .await
+            .unwrap();
+        assert!(service.place_bet(&game.id, 1, 1, 0, 4).await.is_err());
+
+        let snapshot = service.get_game(&game.id).await.unwrap();
+        assert_eq!(snapshot.pot, 12);
+        assert_eq!(
+            snapshot
+                .players
+                .each_ref()
+                .map(|player| player.current_chips),
+            [93, 195]
+        );
+        assert_eq!(snapshot.remaining_cards, 18);
+        assert_eq!(
+            serde_json::to_value(snapshot).unwrap()["bets"],
+            serde_json::json!([
+                {"seat": 1, "stack": 0, "count": 6},
+                {"seat": 2, "stack": 1, "count": 4}
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn held_stack_is_shared_and_cleared_on_release_or_connection_change() {
+        let service = service();
+        let creator = guest();
+        let game = create(&service, &creator).await;
+        assert!(!service.set_held_chip_stack(&game.id, 1, 1, Some(0)).await);
+        service
+            .join_player(&game.id, Uuid::new_v4(), "Opponent", "puppy", 2)
+            .await
+            .unwrap();
+        assert!(!service.set_held_chip_stack(&game.id, 1, 2, Some(0)).await);
+        assert!(!service.set_held_chip_stack(&game.id, 1, 1, Some(10)).await);
+        assert!(service.set_held_chip_stack(&game.id, 1, 1, Some(1)).await);
+        assert!(!service.set_held_chip_stack(&game.id, 1, 1, Some(1)).await);
+        let snapshot = serde_json::to_value(service.get_game(&game.id).await.unwrap()).unwrap();
+        assert_eq!(snapshot["players"][0]["held_chip_stack"], 1);
+        assert!(snapshot["players"][1]["held_chip_stack"].is_null());
+        assert!(service.set_held_chip_stack(&game.id, 1, 1, None).await);
+        assert!(
+            service.get_game(&game.id).await.unwrap().players[0]
+                .held_chip_stack
+                .is_none()
+        );
+
+        assert!(service.set_held_chip_stack(&game.id, 1, 1, Some(1)).await);
+        let (_, replacement) = service
+            .join_player(
+                &game.id,
+                creator.user_id,
+                &creator.display_name,
+                &creator.avatar,
+                3,
+            )
+            .await
+            .unwrap();
+        assert!(replacement.players[0].held_chip_stack.is_none());
+        assert!(!service.set_held_chip_stack(&game.id, 1, 1, Some(1)).await);
+        assert!(service.set_held_chip_stack(&game.id, 1, 3, Some(1)).await);
+        let disconnected = service
+            .leave_connection(&game.id, Some(1), 3)
+            .await
+            .unwrap();
+        assert!(disconnected.players[0].held_chip_stack.is_none());
+    }
+
+    #[tokio::test]
+    async fn rotated_stacks_are_shared_and_keep_their_angles_through_the_ante_and_bets() {
+        let service = service();
+        let game = create(&service, &guest()).await;
+        service
+            .join_player(&game.id, Uuid::new_v4(), "Opponent", "puppy", 2)
+            .await
+            .unwrap();
+        let angles = (0..10)
+            .map(|chip| f64::from(chip) / 10.0)
+            .collect::<Vec<_>>();
+        assert!(
+            !service
+                .set_chip_stack_rotations(&game.id, 1, 2, 9, angles.clone())
+                .await
+        );
+        assert!(
+            !service
+                .set_chip_stack_rotations(&game.id, 1, 1, 9, vec![0.0; 9])
+                .await
+        );
+        assert!(
+            service
+                .set_chip_stack_rotations(&game.id, 1, 1, 9, angles.clone())
+                .await
+        );
+        assert!(
+            !service
+                .set_chip_stack_rotations(&game.id, 1, 1, 9, angles.clone())
+                .await
+        );
+        let shared = serde_json::to_value(service.get_game(&game.id).await.unwrap()).unwrap();
+        assert_eq!(
+            shared["players"][0]["chip_stack_rotations"]["9"],
+            serde_json::json!(angles)
+        );
+        assert!(shared["players"][1].get("chip_stack_rotations").is_none());
+
+        service
+            .games
+            .lock()
+            .await
+            .get_mut(&game.id)
+            .unwrap()
+            .opening_started = Some(Instant::now() - Duration::from_secs(10));
+        assert!(service.start_initial_deal(&game.id, 1, 1).await);
+        assert_eq!(
+            service.get_game(&game.id).await.unwrap().players[0].chip_stack_rotations[&9],
+            angles[..9]
+        );
+        service
+            .games
+            .lock()
+            .await
+            .get_mut(&game.id)
+            .unwrap()
+            .dealt_at = Some(Instant::now() - Duration::from_secs(2));
+        assert!(service.place_bet(&game.id, 1, 1, 9, 3).await.is_ok());
+        let snapshot = service.get_game(&game.id).await.unwrap();
+        assert_eq!(snapshot.players[0].chip_stack_rotations[&9], angles[..6]);
+        assert_eq!(snapshot.bets[0].rotations.as_deref(), Some(&angles[6..9]));
     }
 
     #[tokio::test]
