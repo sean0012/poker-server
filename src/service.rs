@@ -107,12 +107,13 @@ impl GameService {
         let game = games.get_mut(id).ok_or("Game not found")?;
         let now = Instant::now();
 
+        let seats_reserved = game.opening_started.is_some() || game.restart_opening;
         let player = if let Some(player) = game
             .players
             .iter_mut()
             .find(|player| player.user_id == Some(user_id))
         {
-            if (game.opening_started.is_some() && player.disconnected)
+            if (seats_reserved && player.disconnected)
                 || player
                     .reconnect_deadline
                     .is_some_and(|deadline| now >= deadline)
@@ -126,7 +127,7 @@ impl GameService {
         } else {
             game.players
                 .iter_mut()
-                .find(|player| !player.connected && game.opening_started.is_none())
+                .find(|player| !player.connected && !seats_reserved)
                 .ok_or("Game is full")?
         };
 
@@ -149,21 +150,8 @@ impl GameService {
         if game.players.iter().all(|player| player.connected) {
             if game.restart_opening {
                 game.restart_opening = false;
-                game.opening_round += 1;
-                game.opening_started = Some(now);
-                game.opening_paused_at = None;
-                game.ante_at = None;
-                game.dealt_at = None;
-                game.deck = None;
-                game.remaining_cards = game.deck_size;
-                game.pot = 0;
-                game.bets.clear();
-                game.history.clear();
-                for player in &mut game.players {
-                    player.current_chips = player.initial_chips;
-                    player.held_chip_stack = None;
-                    player.chip_stack_rotations.clear();
-                    player.gaze = Gaze::Opponent;
+                if game.opening_started.is_some() {
+                    Self::reset_opening(game);
                 }
             } else if let Some(paused_at) = game.opening_paused_at.take() {
                 let pause_duration = now - paused_at;
@@ -174,6 +162,25 @@ impl GameService {
             game.opening_started.get_or_insert(now);
         }
         Ok((Some(seat), game.clone()))
+    }
+
+    fn reset_opening(game: &mut Game) {
+        game.opening_round += 1;
+        game.opening_started = None;
+        game.opening_paused_at = None;
+        game.ante_at = None;
+        game.dealt_at = None;
+        game.deck = None;
+        game.remaining_cards = game.deck_size;
+        game.pot = 0;
+        game.bets.clear();
+        game.history.clear();
+        for player in &mut game.players {
+            player.current_chips = player.initial_chips;
+            player.held_chip_stack = None;
+            player.chip_stack_rotations.clear();
+            player.gaze = Gaze::Opponent;
+        }
     }
 
     pub async fn set_gaze(&self, id: &str, seat: usize, connection_id: u64, gaze: Gaze) -> bool {
@@ -421,13 +428,16 @@ impl GameService {
                     player.held_chip_stack = None;
                     player.left = explicit;
                     player.reconnect_deadline = None;
+                    let now = Instant::now();
                     if game.opening_started.is_some() {
                         game.restart_opening |= explicit;
-                        let now = Instant::now();
-                        game.opening_paused_at.get_or_insert(now);
-                        if !explicit {
-                            player.reconnect_deadline = Some(now + RECONNECT_GRACE);
+                        let paused_at = *game.opening_paused_at.get_or_insert(now);
+                        if explicit && game.opponent_card(seat, paused_at).is_none() {
+                            Self::reset_opening(game);
                         }
+                    }
+                    if !explicit && (game.opening_started.is_some() || game.restart_opening) {
+                        game.players[seat - 1].reconnect_deadline = Some(now + RECONNECT_GRACE);
                     }
                 }
                 None => game.spectators = game.spectators.saturating_sub(1),
@@ -926,6 +936,60 @@ mod tests {
             "deck"
         );
         assert!(!service.start_initial_deal(&game.id, 1, 5).await);
+    }
+
+    #[tokio::test]
+    async fn explicit_exit_resets_unfinished_opening_immediately() {
+        let service = service();
+        let creator = guest();
+        let game = create(&service, &creator).await;
+        let opponent_id = Uuid::new_v4();
+        service
+            .join_player(&game.id, opponent_id, "Opponent", "puppy", 2)
+            .await
+            .unwrap();
+        service
+            .games
+            .lock()
+            .await
+            .get_mut(&game.id)
+            .unwrap()
+            .opening_started = Some(Instant::now() - Duration::from_secs(20));
+        assert!(service.start_initial_deal(&game.id, 1, 1).await);
+
+        let waiting = service
+            .leave_connection(&game.id, Some(2), 2, true)
+            .await
+            .unwrap();
+        assert!(waiting.players[1].left);
+        assert!(waiting.opening_started.is_none());
+        assert!(waiting.opening_paused_at.is_none());
+        assert!(waiting.ante_at.is_none());
+        assert!(waiting.dealt_at.is_none());
+        assert!(waiting.deck.is_none());
+        assert_eq!(waiting.opening_round, game.opening_round + 1);
+        assert_eq!(waiting.remaining_cards, waiting.deck_size);
+        assert_eq!(waiting.pot, 0);
+        assert!(
+            waiting
+                .players
+                .iter()
+                .all(|p| p.current_chips == p.initial_chips)
+        );
+        assert!(
+            service
+                .join_player(&game.id, Uuid::new_v4(), "Other", "puppy", 3)
+                .await
+                .is_err()
+        );
+
+        let (seat, restarted) = service
+            .join_player(&game.id, opponent_id, "Opponent", "puppy", 4)
+            .await
+            .unwrap();
+        assert_eq!(seat, Some(2));
+        assert!(restarted.opening_started.is_some());
+        assert_eq!(restarted.opening_round, waiting.opening_round);
     }
 
     #[tokio::test]
