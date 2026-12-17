@@ -2,7 +2,8 @@ use crate::{
     models::{Bet, CreateGame, Game, Gaze, Player},
     state::{Games, GuestProfile},
 };
-use rand::seq::SliceRandom;
+use rand::{Rng, seq::SliceRandom};
+use std::{collections::HashMap, f64::consts::TAU};
 use tokio::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -65,7 +66,9 @@ impl GameService {
                 initial_chips: input.initial_chips[index],
                 current_chips: input.initial_chips[index],
                 held_chip_stack: None,
-                chip_stack_rotations: Default::default(),
+                chip_stack_rotations: Self::initial_chip_stack_rotations(
+                    input.initial_chips[index],
+                ),
                 gaze: Gaze::Opponent,
             }),
             spectators: 0,
@@ -164,6 +167,17 @@ impl GameService {
         Ok((Some(seat), game.clone()))
     }
 
+    fn initial_chip_stack_rotations(chips: u32) -> HashMap<u32, Vec<f64>> {
+        let mut rng = rand::rng();
+        (0..chips.div_ceil(CHIPS_PER_STACK))
+            .map(|stack| {
+                let count = (chips - stack * CHIPS_PER_STACK).min(CHIPS_PER_STACK);
+                let rotations = (0..count).map(|_| rng.random_range(0.0..TAU)).collect();
+                (stack, rotations)
+            })
+            .collect()
+    }
+
     fn reset_opening(game: &mut Game) {
         game.opening_round += 1;
         game.opening_started = None;
@@ -178,7 +192,7 @@ impl GameService {
         for player in &mut game.players {
             player.current_chips = player.initial_chips;
             player.held_chip_stack = None;
-            player.chip_stack_rotations.clear();
+            player.chip_stack_rotations = Self::initial_chip_stack_rotations(player.initial_chips);
             player.gaze = Gaze::Opponent;
         }
     }
@@ -375,7 +389,7 @@ impl GameService {
             return false;
         }
         for angle in &mut rotations {
-            *angle = angle.rem_euclid(std::f64::consts::TAU);
+            *angle = angle.rem_euclid(TAU);
         }
         if player.chip_stack_rotations.get(&stack) == Some(&rotations) {
             return false;
@@ -502,7 +516,7 @@ mod tests {
                 CreateGame {
                     name: " test / 東京 ".into(),
                     deck_size: 20,
-                    initial_chips: [100, 200],
+                    initial_chips: [50, 42],
                 },
                 creator,
                 1,
@@ -544,7 +558,7 @@ mod tests {
         assert!(!service.start_initial_deal(&game.id, 1, 1).await);
         let game = service.get_game(&game.id).await.unwrap();
         assert_eq!(game.pot, 2);
-        assert_eq!(game.players.map(|player| player.current_chips), [99, 199]);
+        assert_eq!(game.players.map(|player| player.current_chips), [49, 41]);
         assert_eq!(game.remaining_cards, 18);
         let deck = game.deck.unwrap();
         let mut ordered = deck.to_vec();
@@ -598,7 +612,7 @@ mod tests {
 
         assert!(service.place_bet(&game.id, 1, 2, 0, 1).await.is_err());
         assert!(service.place_bet(&game.id, 1, 1, 0, 0).await.is_err());
-        assert!(service.place_bet(&game.id, 1, 1, 9, 10).await.is_err());
+        assert!(service.place_bet(&game.id, 1, 1, 4, 10).await.is_err());
         let (first, second) = tokio::join!(
             service.place_bet(&game.id, 1, 1, 0, 6),
             service.place_bet(&game.id, 1, 1, 0, 6)
@@ -618,14 +632,14 @@ mod tests {
                 .players
                 .each_ref()
                 .map(|player| player.current_chips),
-            [93, 195]
+            [43, 37]
         );
         assert_eq!(snapshot.remaining_cards, 18);
         assert_eq!(
             serde_json::to_value(snapshot).unwrap()["bets"],
             serde_json::json!([
-                {"seat": 1, "stack": 0, "count": 6},
-                {"seat": 2, "stack": 1, "count": 4}
+                {"seat": 1, "stack": 0, "count": 6, "rotations": game.players[0].chip_stack_rotations[&0][4..]},
+                {"seat": 2, "stack": 1, "count": 4, "rotations": game.players[1].chip_stack_rotations[&1][6..]}
             ])
         );
     }
@@ -688,30 +702,36 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(
             !service
-                .set_chip_stack_rotations(&game.id, 1, 2, 9, angles.clone())
+                .set_chip_stack_rotations(&game.id, 1, 2, 4, angles.clone())
                 .await
         );
         assert!(
             !service
-                .set_chip_stack_rotations(&game.id, 1, 1, 9, vec![0.0; 9])
+                .set_chip_stack_rotations(&game.id, 1, 1, 4, vec![0.0; 9])
                 .await
         );
         assert!(
             service
-                .set_chip_stack_rotations(&game.id, 1, 1, 9, angles.clone())
+                .set_chip_stack_rotations(&game.id, 1, 1, 4, angles.clone())
                 .await
         );
         assert!(
             !service
-                .set_chip_stack_rotations(&game.id, 1, 1, 9, angles.clone())
+                .set_chip_stack_rotations(&game.id, 1, 1, 4, angles.clone())
                 .await
         );
         let shared = serde_json::to_value(service.get_game(&game.id).await.unwrap()).unwrap();
         assert_eq!(
-            shared["players"][0]["chip_stack_rotations"]["9"],
+            shared["players"][0]["chip_stack_rotations"]["4"],
             serde_json::json!(angles)
         );
-        assert!(shared["players"][1].get("chip_stack_rotations").is_none());
+        assert_eq!(
+            shared["players"][1]["chip_stack_rotations"]["4"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
 
         service
             .games
@@ -723,7 +743,7 @@ mod tests {
         assert!(service.start_initial_deal(&game.id, 1, 1).await);
         finish_ante_wait(&service, &game.id).await;
         assert_eq!(
-            service.get_game(&game.id).await.unwrap().players[0].chip_stack_rotations[&9],
+            service.get_game(&game.id).await.unwrap().players[0].chip_stack_rotations[&4],
             angles[..9]
         );
         service
@@ -733,9 +753,9 @@ mod tests {
             .get_mut(&game.id)
             .unwrap()
             .dealt_at = Some(Instant::now() - Duration::from_secs(2));
-        assert!(service.place_bet(&game.id, 1, 1, 9, 3).await.is_ok());
+        assert!(service.place_bet(&game.id, 1, 1, 4, 3).await.is_ok());
         let snapshot = service.get_game(&game.id).await.unwrap();
-        assert_eq!(snapshot.players[0].chip_stack_rotations[&9], angles[..6]);
+        assert_eq!(snapshot.players[0].chip_stack_rotations[&4], angles[..6]);
         assert_eq!(snapshot.bets[0].rotations.as_deref(), Some(&angles[6..9]));
     }
 
@@ -750,7 +770,18 @@ mod tests {
         assert_eq!(game.players[0].avatar, "puppy");
         assert!(game.players[0].connected);
         assert!(!game.players[1].connected);
-        assert_eq!(game.players[1].current_chips, 200);
+        assert_eq!(game.players[1].current_chips, 42);
+        for player in &game.players {
+            assert_eq!(player.chip_stack_rotations.len(), 5);
+            for stack in 0..5 {
+                let rotations = &player.chip_stack_rotations[&stack];
+                assert_eq!(
+                    rotations.len(),
+                    (player.initial_chips - stack * 10).min(10) as usize
+                );
+                assert!(rotations.iter().all(|angle| (0.0..TAU).contains(angle)));
+            }
+        }
         let (seat, _) = service
             .join_player(&game.id, Uuid::new_v4(), "Guest-two", "puppy", 2)
             .await
@@ -911,10 +942,7 @@ mod tests {
         assert!(paused_at >= paused.dealt_at.unwrap());
         assert_eq!(resumed.pot, 2);
         assert_eq!(resumed.deck, paused.deck);
-        assert_eq!(
-            resumed.players.map(|player| player.current_chips),
-            [99, 199]
-        );
+        assert_eq!(resumed.players.map(|player| player.current_chips), [49, 41]);
 
         let (seat, _) = service
             .join_player(&game.id, creator.user_id, "Guest-one", "puppy", 5)

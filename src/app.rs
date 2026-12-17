@@ -24,6 +24,7 @@ use crate::{
 use uuid::Uuid;
 
 const MAX_GAME_NAME_LENGTH: usize = 40;
+const MAX_INITIAL_CHIPS: u32 = 50;
 const SESSION_COOKIE_NAME: &str = "poker_session";
 const EXIT_ROOM_CLOSE_CODE: u16 = 4000;
 
@@ -301,6 +302,13 @@ fn validate_game(input: &CreateGame) -> Result<(), &'static str> {
     }
     if input.initial_chips.contains(&0) {
         return Err("Initial chips must be greater than zero");
+    }
+    if input
+        .initial_chips
+        .iter()
+        .any(|&chips| chips > MAX_INITIAL_CHIPS)
+    {
+        return Err("Initial chips must be at most 50 per player");
     }
     Ok(())
 }
@@ -808,6 +816,10 @@ mod tests {
         assert!(validate_game(&input).is_err());
         input.deck_size = 20;
         input.initial_chips = [0, 20];
+        assert!(validate_game(&input).is_err());
+        input.initial_chips = [50, 50];
+        assert!(validate_game(&input).is_ok());
+        input.initial_chips = [50, 51];
         assert!(validate_game(&input).is_err());
     }
 
